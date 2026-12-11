@@ -29,7 +29,13 @@ cd ~/dataStorage/faf/Second
 bash scripts/run_oxfordpets_offline.sh
 ```
 
-离线入口先检查划分引用的图片和权重校验值，缺文件或校验失败时会报出路径。每次成功启动都会创建一个新的 `runs/loreal-offline-*` 目录，从第一阶段开始训练。终端最后会打印摘要的位置。如果数据放在其他目录，可以把包含 `oxford_pets/` 和 `weights/` 的目录作为脚本的第一个参数。
+离线入口先检查划分引用的图片和权重校验值，缺文件或校验失败时会报出路径。默认启动会创建一个新的 `runs/loreal-offline-*` 目录，从第一阶段开始训练。终端最后会打印摘要的位置。如果数据放在其他目录，可以把包含 `oxford_pets/` 和 `weights/` 的目录作为脚本的第一个参数。
+
+如果已有本机生成的检查点，可以用 `--resume` 指定原实验的目录。脚本会把检查点复制到新目录，已训练完的阶段从评估继续。续跑时沿用原来的实验参数。
+
+```bash
+bash scripts/run_oxfordpets_offline.sh --resume runs/loreal-offline-XXXXXX
+```
 
 ## 准备 Python 环境
 

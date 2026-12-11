@@ -8,6 +8,15 @@ fi
 export LOREAL_OFFLINE_ACTIVE=1
 
 repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+resume_dir=""
+if [[ "${1:-}" == "--resume" ]]; then
+  resume_dir="$(cd -- "${2:?请在 --resume 后指定已有的实验目录}" && pwd)"
+  shift 2
+  if [[ ! -d "$resume_dir/output" ]]; then
+    printf '找不到已有的训练输出 %s/output\n' "$resume_dir" >&2
+    exit 2
+  fi
+fi
 data_root="$(cd -- "${1:-$repo_dir/../fgvc-data}" && pwd)"
 PYTHON="${PYTHON:-$(command -v python3)}"
 export DATA_ROOT="$data_root"
@@ -38,6 +47,11 @@ PY
 
 mkdir -p "$repo_dir/runs"
 OUTPUT_ROOT="$(mktemp -d "$repo_dir/runs/loreal-offline-XXXXXX")"
+if [[ -n "$resume_dir" ]]; then
+  cp -a -- "$resume_dir/output" "$OUTPUT_ROOT/"
+  export FORCE=False RESET_LOREAL=0
+  printf '已从 %s 复制训练检查点\n' "$resume_dir"
+fi
 export OUTPUT_ROOT
 printf '本次离线实验的输出目录为 %s\n' "$OUTPUT_ROOT"
 

@@ -24,6 +24,20 @@ class _BaseWarmupScheduler(_LRScheduler):
     def get_lr(self):
         raise NotImplementedError
 
+    def state_dict(self):
+        state = super().state_dict()
+        state["successor"] = self.successor.state_dict()
+        return state
+
+    def load_state_dict(self, state_dict):
+        state = state_dict.copy()
+        successor_state = state.pop("successor")
+        if not isinstance(successor_state, dict):
+            # Older checkpoints stored the scheduler object here.
+            successor_state = successor_state.state_dict()
+        super().load_state_dict(state)
+        self.successor.load_state_dict(successor_state)
+
     def step(self, epoch=None):
         if self.last_epoch >= self.warmup_epoch:
             self.successor.step(epoch)

@@ -5,8 +5,7 @@ import pickle
 import shutil
 import os.path as osp
 import warnings
-from functools import partial
-from collections import OrderedDict
+from collections import Counter, OrderedDict, defaultdict
 import torch
 import torch.nn as nn
 
@@ -74,6 +73,36 @@ def save_checkpoint(
         print('Best checkpoint saved to "{}"'.format(best_fpath))
 
 
+def _load_checkpoint_state(fpath, map_location, **load_options):
+    try:
+        return torch.load(fpath, map_location=map_location, **load_options)
+    except pickle.UnpicklingError:
+        safe_globals = getattr(torch.serialization, "safe_globals", None)
+        if safe_globals is None:
+            raise
+
+        from ..optim.radam import RAdam
+
+        # Legacy warmup checkpoints pickled the successor and its optimizer.
+        legacy_types = [
+            torch.optim.lr_scheduler.CosineAnnealingLR,
+            torch.optim.lr_scheduler.StepLR,
+            torch.optim.lr_scheduler.MultiStepLR,
+            torch.optim.SGD,
+            torch.optim.Adam,
+            torch.optim.AdamW,
+            torch.optim.RMSprop,
+            RAdam,
+            Counter,
+            defaultdict,
+            dict,
+        ]
+        with safe_globals(legacy_types):
+            return torch.load(
+                fpath, map_location=map_location, weights_only=True, **load_options
+            )
+
+
 def load_checkpoint(fpath):
     r"""Load checkpoint.
 
@@ -99,14 +128,10 @@ def load_checkpoint(fpath):
     map_location = None if torch.cuda.is_available() else "cpu"
 
     try:
-        checkpoint = torch.load(fpath, map_location=map_location)
+        checkpoint = _load_checkpoint_state(fpath, map_location)
 
     except UnicodeDecodeError:
-        pickle.load = partial(pickle.load, encoding="latin1")
-        pickle.Unpickler = partial(pickle.Unpickler, encoding="latin1")
-        checkpoint = torch.load(
-            fpath, pickle_module=pickle, map_location=map_location
-        )
+        checkpoint = _load_checkpoint_state(fpath, map_location, encoding="latin1")
 
     except Exception:
         print('Unable to load checkpoint from "{}"'.format(fpath))
