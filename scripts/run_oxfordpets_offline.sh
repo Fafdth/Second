@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ "${LOREAL_OFFLINE_ACTIVE:-}" == "1" ]]; then
+  printf '离线入口被重复调用。请检查 scripts/run_lr_base_new.sh 是否被替换。\n' >&2
+  exit 2
+fi
+export LOREAL_OFFLINE_ACTIVE=1
+
 repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 data_root="$(cd -- "${1:-$repo_dir/../fgvc-data}" && pwd)"
 PYTHON="${PYTHON:-$(command -v python3)}"
@@ -35,4 +41,4 @@ OUTPUT_ROOT="$(mktemp -d "$repo_dir/runs/loreal-offline-XXXXXX")"
 export OUTPUT_ROOT
 printf '本次离线实验的输出目录为 %s\n' "$OUTPUT_ROOT"
 
-exec bash "$repo_dir/scripts/run_oxfordpets_baseline.sh"
+DATASET=oxford_pets exec bash "$repo_dir/scripts/run_lr_base_new.sh"
