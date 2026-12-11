@@ -4,7 +4,6 @@ logging.disable(logging.WARNING)  # isort:skip
 import pickle
 import logging
 import os.path as osp
-from wilds import get_dataset as wilds_get_dataset
 
 from dassl.data.datasets import Datum, DatasetBase
 
@@ -30,9 +29,10 @@ class WILDSBase(DatasetBase):
                 val = dataset["val"]
                 test = dataset["test"]
         else:
-            dataset = wilds_get_dataset(
-                dataset=name, root_dir=root, download=True
-            )
+            # Importing WILDS starts a background package version check.
+            from wilds import get_dataset
+
+            dataset = get_dataset(dataset=name, root_dir=root, download=True)
             subset_train = dataset.get_subset("train")
             subset_val = dataset.get_subset("val")
             subset_test = dataset.get_subset("test")
