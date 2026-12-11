@@ -37,8 +37,19 @@ _MODELS = {
 }
 
 
+def _sha256_file(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 def _download(url: str, root: str = os.path.expanduser("~/.cache/clip")):
-    os.makedirs(root, exist_ok=True)
+    # Second offline runs provide an explicit directory for verified checkpoints.
+    local_model_dir = os.environ.get("CLIP_MODEL_DIR")
+    if local_model_dir:
+        root = os.path.expanduser(local_model_dir)
     filename = os.path.basename(url)
 
     expected_sha256 = url.split("/")[-2]
@@ -48,11 +59,18 @@ def _download(url: str, root: str = os.path.expanduser("~/.cache/clip")):
         raise RuntimeError(f"{download_target} exists and is not a regular file")
 
     if os.path.isfile(download_target):
-        if hashlib.sha256(open(download_target, "rb").read()).hexdigest() == expected_sha256:
+        if _sha256_file(download_target) == expected_sha256:
             return download_target
-        else:
-            warnings.warn(f"{download_target} exists, but the SHA256 checksum does not match; re-downloading the file")
+        if local_model_dir:
+            raise RuntimeError(
+                f"Local CLIP checkpoint has an incorrect SHA-256: {download_target}. "
+                f"Expected {expected_sha256}"
+            )
+        warnings.warn(f"{download_target} exists, but the SHA256 checksum does not match; re-downloading the file")
+    elif local_model_dir:
+        raise FileNotFoundError(f"Missing local CLIP checkpoint: {download_target}")
 
+    os.makedirs(root, exist_ok=True)
     with urllib.request.urlopen(url) as source, open(download_target, "wb") as output:
         with tqdm(total=int(source.info().get("Content-Length")), ncols=80, unit='iB', unit_scale=True) as loop:
             while True:
@@ -63,8 +81,8 @@ def _download(url: str, root: str = os.path.expanduser("~/.cache/clip")):
                 output.write(buffer)
                 loop.update(len(buffer))
 
-    if hashlib.sha256(open(download_target, "rb").read()).hexdigest() != expected_sha256:
-        raise RuntimeError(f"Model has been downloaded but the SHA256 checksum does not not match")
+    if _sha256_file(download_target) != expected_sha256:
+        raise RuntimeError("The downloaded CLIP checkpoint has an incorrect SHA-256")
 
     return download_target
 

@@ -2,6 +2,35 @@
 
 首轮实验使用 OxfordPets、96×96 输入、每个基类 16 张训练图和 seed 1。脚本依次训练标准分辨率 CoOp、低分辨率 CoOp 和 LOREAL 蒸馏模型，然后输出基类和新类结果。[论文项目](https://xuc865.github.io/loreal/index.html)
 
+## 从头离线运行
+
+在已装好依赖的 `FAF` 环境使用离线入口。把解压的图片、作者的划分和原版 CLIP 权重放到下列路径。
+
+```text
+~/dataStorage/faf/fgvc-data/
+├── oxford_pets/
+│   ├── images/
+│   └── split_zhou_OxfordPets.json
+└── weights/
+    └── ViT-B-16.pt
+```
+
+此前成功启动过训练时，可以从默认缓存复制权重。
+
+```bash
+mkdir -p ~/dataStorage/faf/fgvc-data/weights
+cp -n ~/.cache/clip/ViT-B-16.pt ~/dataStorage/faf/fgvc-data/weights/
+```
+
+首次准备权重时，在能联网的电脑手动下载后上传到 `weights/`。ViT-B/16 权重的 SHA-256 是 `5806e77cd80f8b59890b7e101eabd078d9fb84e6937f9e85e4ecb61988df416f`。[下载 OpenAI CLIP ViT-B/16](https://openaipublic.azureedge.net/clip/models/5806e77cd80f8b59890b7e101eabd078d9fb84e6937f9e85e4ecb61988df416f/ViT-B-16.pt) · [下载 CoOp 划分](https://drive.google.com/file/d/1501r8Ber4nNKvmlFVQZ8SeUHTcdTTEqs/view)
+
+```bash
+cd ~/dataStorage/faf/Second
+bash scripts/run_oxfordpets_offline.sh
+```
+
+离线入口先检查划分引用的图片和权重校验值，缺文件或校验失败时会报出路径。每次成功启动都会创建一个新的 `runs/loreal-offline-*` 目录，从第一阶段开始训练。终端最后会打印摘要的位置。如果数据放在其他目录，可以把包含 `oxford_pets/` 和 `weights/` 的目录作为脚本的第一个参数。
+
 ## 准备 Python 环境
 
 在 PyCharm 的远程终端进入项目目录。下面以支持 CUDA 12.8 的驱动为例，创建独立的 Conda 环境。

@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+data_root="$(cd -- "${1:-$repo_dir/../fgvc-data}" && pwd)"
+PYTHON="${PYTHON:-$(command -v python3)}"
+export DATA_ROOT="$data_root"
+export CLIP_MODEL_DIR="$data_root/weights"
+export PYTHON PYTHONUNBUFFERED=1
+cd "$repo_dir"
+
+"$PYTHON" - <<'PY'
+import os
+from pathlib import Path
+
+import train
+from clip import clip
+from datasets.oxford_pets import OxfordPets
+
+pets_dir = Path(os.environ["DATA_ROOT"]) / "oxford_pets"
+train_data, val_data, test_data = OxfordPets.read_split(
+    str(pets_dir / "split_zhou_OxfordPets.json"),
+    str(pets_dir / "images"),
+)
+if not all((train_data, val_data, test_data)):
+    raise ValueError("OxfordPets requires nonempty train, val, and test splits")
+print(f"OxfordPets images verified: {len(train_data)} train, {len(val_data)} val, {len(test_data)} test")
+
+checkpoint = clip._download(clip._MODELS["ViT-B/16"])
+print(f"Local CLIP checkpoint verified: {checkpoint}")
+PY
+
+mkdir -p "$repo_dir/runs"
+OUTPUT_ROOT="$(mktemp -d "$repo_dir/runs/loreal-offline-XXXXXX")"
+export OUTPUT_ROOT
+printf '本次离线实验的输出目录为 %s\n' "$OUTPUT_ROOT"
+
+exec bash "$repo_dir/scripts/run_oxfordpets_baseline.sh"
