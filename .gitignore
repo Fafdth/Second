@@ -19,3 +19,7 @@ runs/
 .venv/
 venv/
 env/
+
+# Second experiment workspace
+.idea/
+result_*.txt

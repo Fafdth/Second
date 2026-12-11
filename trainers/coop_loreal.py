@@ -387,7 +387,8 @@ class CoOp_LOREAL(TrainerX):
         print(f"Loading CLIP (backbone: {cfg.MODEL.BACKBONE.NAME})")
         clip_model = load_clip_to_cpu(cfg)
         
-        if cfg.TRAINER.COOP.PREC == "fp32" or cfg.TRAINER.COOP.PREC == "amp":
+        use_fp32 = cfg.TRAINER.COOP.PREC in ("fp32", "amp")
+        if use_fp32:
             # CLIP's default precision is fp16
             clip_model.float()
 
@@ -417,6 +418,9 @@ class CoOp_LOREAL(TrainerX):
 
         # -------------------------------------------------- 
         clip_model_teacher = load_clip_to_cpu(cfg)
+        if use_fp32:
+            # Second compatibility fix: both branches share the FP32 meta-nets.
+            clip_model_teacher.float()
         self.model_teacher = CustomCLIP(cfg, classnames, clip_model_teacher) 
         self.train_modal = cfg.TRAINER.MODAL 
         stage1_dir = self._stage_dir("stage1", CONFIG, TOSI, SEED)

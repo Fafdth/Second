@@ -13,6 +13,10 @@
 
 </div>
 
+## Second
+
+[在 PyCharm 远程终端复现 OxfordPets 基线](docs/SECOND_RUN.md)
+
 ## Overview
 
 LOREAL is a prompt-learning framework for low-resolution vision-language recognition. It augments a CoOp-style prompt learner with attribute-conditioned prompt tokens and trains them through self-distillation between a standard-resolution branch and a low-resolution branch.

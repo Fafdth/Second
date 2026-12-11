@@ -1,0 +1,13 @@
+ftfy==6.1.1
+future
+gdown
+matplotlib
+regex
+scikit-learn
+scipy
+six
+tabulate
+tensorboard
+tqdm
+wilds==1.2.2
+yacs
