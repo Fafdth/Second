@@ -45,8 +45,9 @@ checkpoint = clip._download(clip._MODELS["ViT-B/16"])
 print(f"Local CLIP checkpoint verified: {checkpoint}")
 PY
 
-mkdir -p "$repo_dir/runs"
-OUTPUT_ROOT="$(mktemp -d "$repo_dir/runs/loreal-offline-XXXXXX")"
+run_history="$repo_dir/runs/history"
+mkdir -p "$run_history"
+OUTPUT_ROOT="$(mktemp -d "$run_history/loreal-offline-XXXXXX")"
 if [[ -n "$resume_dir" ]]; then
   cp -a -- "$resume_dir/output" "$OUTPUT_ROOT/"
   export FORCE=False RESET_LOREAL=0
@@ -55,4 +56,5 @@ fi
 export OUTPUT_ROOT
 printf '本次离线实验的输出目录为 %s\n' "$OUTPUT_ROOT"
 
-DATASET=oxford_pets exec bash "$repo_dir/scripts/run_lr_base_new.sh"
+DATASET=oxford_pets bash "$repo_dir/scripts/run_lr_base_new.sh"
+"$PYTHON" "$repo_dir/scripts/export_oxfordpets_results.py" "$OUTPUT_ROOT"

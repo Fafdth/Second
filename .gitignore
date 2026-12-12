@@ -9,6 +9,7 @@ output/
 outputs/
 wandb/
 runs/
+/results/
 *.pth
 *.pth.tar
 *.pth.tar-*

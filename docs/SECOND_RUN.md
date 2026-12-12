@@ -29,13 +29,21 @@ cd ~/dataStorage/faf/Second
 bash scripts/run_oxfordpets_offline.sh
 ```
 
-离线入口先检查划分引用的图片和权重校验值，缺文件或校验失败时会报出路径。默认启动会创建一个新的 `runs/loreal-offline-*` 目录，从第一阶段开始训练。终端最后会打印摘要的位置。如果数据放在其他目录，可以把包含 `oxford_pets/` 和 `weights/` 的目录作为脚本的第一个参数。
+离线入口先检查划分引用的图片和权重校验值，缺文件或校验失败时会报出路径。每次运行的日志和检查点集中放在 `runs/history/loreal-offline-*`。完成后，在 `results/` 会生成一份文本，写有低分辨率 CoOp 和 LOREAL 的 Base、New、H 和实验设置。终端最后一行给出这份文件的路径。如果数据放在其他目录，可以把包含 `oxford_pets/` 和 `weights/` 的目录作为脚本的第一个参数。
 
 如果已有本机生成的检查点，可以用 `--resume` 指定原实验的目录。脚本会把检查点复制到新目录，已训练完的阶段从评估继续。续跑时沿用原来的实验参数。
 
 ```bash
-bash scripts/run_oxfordpets_offline.sh --resume runs/loreal-offline-XXXXXX
+bash scripts/run_oxfordpets_offline.sh --resume runs/history/loreal-offline-XXXXXX
 ```
+
+也可以从已经完成的运行导出成绩。下面的命令查找最近完成的 `seed=2` 交叉熵消融，同时搜索以前的 `runs/loreal-offline-*` 和新的 `runs/history/`。
+
+```bash
+python scripts/export_oxfordpets_results.py --seed 2 --ce-only
+```
+
+如果知道具体的运行目录，可以把目录路径传给 `export_oxfordpets_results.py`。
 
 ## 准备 Python 环境
 
@@ -74,16 +82,16 @@ gdown 1501r8Ber4nNKvmlFVQZ8SeUHTcdTTEqs \
 
 数据最终应位于 `$DATA_ROOT/oxford_pets/images/` 和 `$DATA_ROOT/oxford_pets/split_zhou_OxfordPets.json`。第一次训练会下载并校验 OpenAI CLIP ViT-B/16 权重，缓存目录是 `~/.cache/clip`。
 
-## 运行与查看结果
+## 重复基线实验
 
 在已激活环境的项目终端执行。
 
 ```bash
-bash scripts/run_oxfordpets_baseline.sh
-cat runs/loreal-baseline/logs/CoOp_LOREAL/oxford_pets/res96/seed1/lr_base_new_summary.txt
+SEED=2 bash scripts/run_oxfordpets_offline.sh
+SEED=3 bash scripts/run_oxfordpets_offline.sh
 ```
 
-总结文件包含 LOREAL 的 Base 和 New 准确率。同目录的 `baseline_lr_base_stage2.log` 和 `baseline_lr_new_eval.log` 分别记录低清 CoOp 的 Base 和 New。首轮完成后，可用 `SEED=2 bash scripts/run_oxfordpets_baseline.sh` 和 `SEED=3 bash scripts/run_oxfordpets_baseline.sh` 重复实验。
+每个种子的成绩文件都会出现在 `results/`，文件名包含分辨率、种子和实验类型。
 
 ## 代码来源
 
