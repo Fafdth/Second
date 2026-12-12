@@ -19,6 +19,8 @@ REPO_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_DIR))
 
 import train
+from dassl.data.data_manager import build_data_loader
+from dassl.data.transforms import build_transform
 from scripts.export_oxfordpets_results import SUMMARY_PATH
 
 
@@ -36,6 +38,7 @@ class Evaluation:
     logged_correct: Optional[int]
     scores: dict
     stable: set = field(default_factory=set)
+    calibration: Optional["Evaluation"] = None
 
 
 def log_directory(run_dir):
@@ -54,7 +57,10 @@ def local_output_path(run_dir, logged_path):
 
 
 @torch.no_grad()
-def replay_eval(run_dir, log_path, data_root, scratch, keep_scores=False, probe_resolution=None):
+def replay_eval(
+    run_dir, log_path, data_root, scratch, keep_scores=False, probe_resolution=None,
+    *, calibration_items=None,
+):
     log = log_path.read_text(encoding="utf-8", errors="replace")
     arguments, _, recorded = log.partition("** Config **\n************\n")
     config_text, end, _ = recorded.partition("\nCollecting env info ...")
@@ -97,11 +103,45 @@ def replay_eval(run_dir, log_path, data_root, scratch, keep_scores=False, probe_
     if cfg.TEST.SPLIT == "val" and trainer.val_loader is not None:
         loader = trainer.val_loader
 
+    key = (
+        cfg.SEED, cfg.LOREAL.TOSIZE, cfg.DATASET.NUM_SHOTS, cfg.DATASET.SUBSAMPLE_CLASSES,
+        tuple(sorted(trainer.dm.lab2cname.items())),
+    )
+    evaluation = score_loader(trainer, loader, key, log_path.name, keep_scores, probe_resolution)
+    if logged_total != len(evaluation.labels):
+        raise ValueError(f"Evaluation set size differs from the recorded run in {log_path}")
+    evaluation.logged_correct = logged_correct
+
+    if calibration_items is not None:
+        dataset = trainer.dm.dataset
+        calibration_paths = {Path(item.impath).resolve() for item in calibration_items}
+        if any(
+            Path(item.impath).resolve() in calibration_paths
+            for subset in (dataset.train_x, dataset.val, dataset.test) for item in subset
+        ):
+            raise ValueError(f"Calibration overlaps the loaded train or test data in {log_path}")
+        class_names = trainer.dm.lab2cname
+        if cfg.DATASET.SUBSAMPLE_CLASSES != "base" or any(
+            class_names.get(item.label) != item.classname for item in calibration_items
+        ):
+            raise ValueError(f"Calibration classes differ from the base checkpoint in {log_path}")
+        calibration_loader = build_data_loader(
+            cfg, sampler_type=cfg.DATALOADER.TEST.SAMPLER, data_source=calibration_items,
+            batch_size=cfg.DATALOADER.TEST.BATCH_SIZE, tfm=build_transform(cfg, is_train=False),
+            is_train=False,
+        )
+        evaluation.calibration = score_loader(
+            trainer, calibration_loader, key, f"calibration {log_path.name}", keep_scores=True,
+        )
+    return evaluation
+
+
+def score_loader(trainer, loader, key, name, keep_scores, probe_resolution=None):
     labels = {}
     correct = set()
     scores = {}
     stable = set()
-    for batch in tqdm(loader, desc=log_path.name):
+    for batch in tqdm(loader, desc=name):
         _, images, targets = trainer.parse_batch_sas(batch)
         logits = trainer.model_inference(images)
         predictions = logits.argmax(dim=1).tolist()
@@ -123,15 +163,8 @@ def replay_eval(run_dir, log_path, data_root, scratch, keep_scores=False, probe_
             if prediction == target:
                 correct.add(path)
     if len(labels) != len(loader.dataset):
-        raise ValueError(f"Unexpected evaluation sample count for {log_path}")
-
-    if logged_total != len(labels):
-        raise ValueError(f"Evaluation set size differs from the recorded run in {log_path}")
-    key = (
-        cfg.SEED, cfg.LOREAL.TOSIZE, cfg.DATASET.NUM_SHOTS, cfg.DATASET.SUBSAMPLE_CLASSES,
-        tuple(sorted(trainer.dm.lab2cname.items())),
-    )
-    return Evaluation(key, labels, correct, logged_correct, scores, stable)
+        raise ValueError(f"Unexpected evaluation sample count for {name}")
+    return Evaluation(key, labels, correct, None, scores, stable)
 
 
 def check_alignment(name, reference, *others):
