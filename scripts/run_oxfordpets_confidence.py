@@ -34,6 +34,13 @@ CONFIDENCE = "Confidence fusion"
 BASELINES = (COOP, LOREAL, EQUAL)
 METHODS = (*BASELINES, CALIBRATED, CONFIDENCE)
 PROTOCOL = "oxfordpets-heldout-base-confidence-v1"
+MAX_PROB = "Max-probability routing"
+TOP_TWO = "Top-two-gap routing"
+SELECTED = "Validation-selected routing"
+SIGNALS = (MAX_PROB, TOP_TWO)
+ROUTING_METHODS = (*METHODS, *SIGNALS, SELECTED)
+ROUTING_PROTOCOL = "oxfordpets-heldout-base-disagreement-v1"
+THRESHOLDS = (1.0, 0.75, 0.5, 0.3, 0.2, 0.15, 0.10, 0.05, 0.0)
 
 
 @dataclass
@@ -105,12 +112,105 @@ def fit_temperature(logits, labels):
     }
 
 
-def evaluate_fusion(coop, loreal, temperatures):
+def fit_temperatures(scores, labels):
+    return {
+        method: fit_temperature(logits, labels)
+        for method, logits in zip((COOP, LOREAL), scores)
+    }
+
+
+def routing_signals(coop_prob, loreal_prob):
+    coop_top, loreal_top = (prob.topk(2, dim=1).values for prob in (coop_prob, loreal_prob))
+    return {
+        MAX_PROB: coop_top[:, 0] - loreal_top[:, 0],
+        TOP_TWO: (coop_top[:, 0] - coop_top[:, 1]) - (loreal_top[:, 0] - loreal_top[:, 1]),
+    }
+
+
+def fit_threshold(signal, disagree, gain):
+    # The threshold of 1 leaves all predictions with LOREAL. Ties favor fewer switches.
+    thresholds = signal.new_tensor(THRESHOLDS)
+    switches = disagree[:, None] & (signal[:, None] > thresholds)
+    gains = (switches * gain[:, None]).sum(dim=0).tolist()
+    counts = switches.sum(dim=0).tolist()
+    best = max(range(len(THRESHOLDS)), key=lambda i: (gains[i], -counts[i]))
+    return THRESHOLDS[best]
+
+
+def switch_stats(switch, coop_only, loreal_only):
+    return {
+        "switched_to_coop": int(switch.sum()),
+        "wrong_to_right": int((switch & coop_only).sum()),
+        "right_to_wrong": int((switch & loreal_only).sum()),
+    }
+
+
+def preference_auc(signal, coop_only, loreal_only):
+    if not coop_only.any() or not loreal_only.any():
+        return None
+    differences = signal[coop_only, None] - signal[loreal_only][None, :]
+    return ((differences > 0).float() + 0.5 * (differences == 0)).mean().item()
+
+
+def validate_routing(scores, labels, temperatures):
+    classes = labels.unique(sorted=True)
+    folds = min(3, len(classes))
+    if folds < 2:
+        raise ValueError("分歧规则的按类别留出验证至少需要两个基类")
+
+    coop_pred, loreal_pred = (logits.argmax(dim=1) for logits in scores)
+    disagree = coop_pred != loreal_pred
+    coop_only = disagree & (coop_pred == labels)
+    loreal_only = disagree & (loreal_pred == labels)
+    gain = coop_only.int() - loreal_only.int()
+    oof_signals = {method: torch.empty_like(scores[0][:, 0]) for method in SIGNALS}
+    oof_switches = {method: torch.zeros_like(disagree) for method in SIGNALS}
+    for fold in range(folds):
+        held_out = torch.isin(labels, classes[fold::folds])
+        fitted = fit_temperatures(tuple(logits[~held_out] for logits in scores), labels[~held_out])
+        probabilities = [
+            (logits / fitted[method]["temperature"]).softmax(dim=1)
+            for method, logits in zip((COOP, LOREAL), scores)
+        ]
+        for method, signal in routing_signals(*probabilities).items():
+            threshold = fit_threshold(signal[~held_out], disagree[~held_out], gain[~held_out])
+            oof_signals[method][held_out] = signal[held_out]
+            oof_switches[method][held_out] = disagree[held_out] & (signal[held_out] > threshold)
+
+    diagnostics = {}
+    for method in SIGNALS:
+        stat = switch_stats(oof_switches[method], coop_only, loreal_only)
+        stat["net_correct"] = stat["wrong_to_right"] - stat["right_to_wrong"]
+        stat["auc_when_exactly_one_correct"] = preference_auc(oof_signals[method], coop_only, loreal_only)
+        diagnostics[method] = stat
+    selected = max(SIGNALS, key=lambda method: (
+        diagnostics[method]["net_correct"], -diagnostics[method]["switched_to_coop"],
+    ))
+    if diagnostics[selected]["net_correct"] <= 0:
+        selected = LOREAL
+
+    probabilities = [
+        (logits / temperatures[method]["temperature"]).softmax(dim=1)
+        for method, logits in zip((COOP, LOREAL), scores)
+    ]
+    return {
+        "class_folds": folds, "selected": selected,
+        "disagreements": int(disagree.sum()), "coop_only_correct": int(coop_only.sum()),
+        "loreal_only_correct": int(loreal_only.sum()), "out_of_fold": diagnostics,
+        "thresholds": {
+            method: fit_threshold(signal, disagree, gain)
+            for method, signal in routing_signals(*probabilities).items()
+        },
+    }
+
+
+def evaluate_fusion(coop, loreal, temperatures, routing=None):
     labels, (coop_logits, loreal_logits) = paired_scores(coop, loreal)
     coop_cal = coop_logits / temperatures[COOP]["temperature"]
     loreal_cal = loreal_logits / temperatures[LOREAL]["temperature"]
-    coop_conf = coop_cal.softmax(dim=1).amax(dim=1, keepdim=True)
-    loreal_conf = loreal_cal.softmax(dim=1).amax(dim=1, keepdim=True)
+    coop_prob, loreal_prob = (scores.softmax(dim=1) for scores in (coop_cal, loreal_cal))
+    coop_conf = coop_prob.amax(dim=1, keepdim=True)
+    loreal_conf = loreal_prob.amax(dim=1, keepdim=True)
     coop_weight = coop_conf / (coop_conf + loreal_conf)
     predictions = {
         COOP: coop_logits.argmax(dim=1),
@@ -133,18 +233,37 @@ def evaluate_fusion(coop, loreal, temperatures):
             for method in (LOREAL, EQUAL, CALIBRATED)
         },
     }
+    if routing is not None:
+        coop_only = disagree & correct[COOP]
+        loreal_only = disagree & correct[LOREAL]
+        switches = {
+            method: disagree & (signal > routing["thresholds"][method])
+            for method, signal in routing_signals(coop_prob, loreal_prob).items()
+        }
+        switches[SELECTED] = switches.get(routing["selected"], torch.zeros_like(disagree))
+        details["routing"] = {
+            "coop_only_correct": int(coop_only.sum()), "loreal_only_correct": int(loreal_only.sum()),
+            "neither_correct": int((disagree & ~(coop_only | loreal_only)).sum()),
+            "switches": {
+                method: switch_stats(switch, coop_only, loreal_only)
+                for method, switch in switches.items()
+            },
+        }
+        for method, switch in switches.items():
+            correct[method] = torch.where(switch, correct[COOP], correct[LOREAL])
     counts = {method: (int(values.sum()), len(labels)) for method, values in correct.items()}
     return counts, details
 
 
-def evaluate_run(resolution, seed, source, data_root, items):
+def evaluate_run(resolution, seed, source, data_root, items, *, disagreement=False):
     run_dirs = (REPO_DIR / "runs/history" / source.name, REPO_DIR / "runs" / source.name)
     run_dir = next((p for p in run_dirs if (p / "output").is_dir()), None)
     if run_dir is None:
         raise FileNotFoundError(f"找不到原始检查点目录 {source.name}/output")
     logs = log_directory(run_dir)
     temperatures = {}
-    counts = {method: [] for method in METHODS}
+    routing = None
+    counts = {method: [] for method in (ROUTING_METHODS if disagreement else METHODS)}
     details = {}
     with TemporaryDirectory(prefix="oxfordpets-confidence-") as scratch:
         for index, (split, log_names) in enumerate(LOG_FILES.items()):
@@ -162,11 +281,11 @@ def evaluate_run(resolution, seed, source, data_root, items):
             if split == "Base":
                 check_alignment("Base validation", coop.calibration, loreal.calibration)
                 calibration_labels, calibration_scores = paired_scores(coop.calibration, loreal.calibration)
-                temperatures = {
-                    method: fit_temperature(logits, calibration_labels)
-                    for method, logits in zip((COOP, LOREAL), calibration_scores)
-                }
-            split_counts, details[split] = evaluate_fusion(coop, loreal, temperatures)
+                temperatures = fit_temperatures(calibration_scores, calibration_labels)
+                if disagreement:
+                    routing = validate_routing(calibration_scores, calibration_labels, temperatures)
+                    print(f"  基类验证集选择 {routing['selected']}", flush=True)
+            split_counts, details[split] = evaluate_fusion(coop, loreal, temperatures, routing)
             for method in BASELINES:
                 if split_counts[method] != source.counts[method][index]:
                     raise ValueError(
@@ -175,11 +294,14 @@ def evaluate_run(resolution, seed, source, data_root, items):
                     )
             for method, value in split_counts.items():
                 counts[method].append(value)
-    return {
+    record = {
         "resolution": resolution, "seed": seed, "run": source.name,
         "validation_samples": len(items), "calibration": temperatures,
         "counts": counts, "test_diagnostics": details,
     }
+    if routing is not None:
+        record["routing_validation"] = routing
+    return record
 
 
 def cached_results(destination, signature):
@@ -196,12 +318,24 @@ def cached_results(destination, signature):
 
 
 def write_bundle(destination, signature, jobs, results, failures):
+    disagreement = signature["protocol"] == ROUTING_PROTOCOL
+    methods = ROUTING_METHODS if disagreement else METHODS
+    title = "分歧路由" if disagreement else "置信度融合"
+    primary = SELECTED if disagreement else CONFIDENCE
+    controls = (LOREAL, EQUAL, CALIBRATED, CONFIDENCE) if disagreement else (LOREAL, EQUAL, CALIBRATED)
     summary = [
-        "OxfordPets 置信度融合离线批跑", f"已完成 {len(results)}/{len(jobs)} 组",
+        f"OxfordPets {title}离线批跑", f"已完成 {len(results)}/{len(jobs)} 组",
         "每组只用原始 OxfordPets val 划分中的基类图片，分别以负对数似然校准两个模型的温度。",
         "Calibrated equal fusion 使用校准后 logits 的平均。Confidence fusion 按两个最大类别概率的比例加权。",
         "Base、New、H 为百分数，汇总采用种子均值 ± 样本标准差。",
     ]
+    if disagreement:
+        summary.extend((
+            "路由以 LOREAL 为默认，仅在两模型预测不同且 CoOp 的置信信号优势超过阈值时改用 CoOp。",
+            "分别比较最大类别概率与前两名类别的概率差，两种信号均使用温度校准后的概率。",
+            "按类别留出校准集各折，重拟温度和阈值，以留出预测的净正确数选择信号，持平时优先少切换。",
+            "若两个信号在留出预测上均无正收益，主结果沿用 LOREAL。选定规则用全基类验证集拟合后测试。",
+        ))
     table = io.StringIO(newline="")
     writer = csv.writer(table)
     writer.writerow((
@@ -209,7 +343,7 @@ def write_bundle(destination, signature, jobs, results, failures):
         "base_pct", "new_pct", "h_pct", "run",
     ))
     for (res, seed), record in sorted(results.items()):
-        for method in METHODS:
+        for method in methods:
             pair = record["counts"][method]
             writer.writerow((
                 res, seed, method, *pair[0], *pair[1],
@@ -220,30 +354,43 @@ def write_bundle(destination, signature, jobs, results, failures):
         if not group:
             continue
         summary.extend(("", f"{resolution}×{resolution}  n={len(group)}"))
-        for method in METHODS:
+        for method in methods:
             columns = zip(*(rates(counts[method]) for counts in group))
             base, new, h = (
                 f"{mean(column):.2f} ± {stdev(column):.2f}" if len(column) > 1 else f"{column[0]:.2f}"
                 for column in columns
             )
             summary.append(f"  {method:<25} Base={base}  New={new}  H={h}")
-        for control in (LOREAL, EQUAL, CALIBRATED):
-            pairs = ((rates(counts[CONFIDENCE]), rates(counts[control])) for counts in group)
+        for control in controls:
+            pairs = ((rates(counts[primary]), rates(counts[control])) for counts in group)
             deltas = [tuple(a - b for a, b in zip(adaptive, fixed)) for adaptive, fixed in pairs]
             base, new, h = (mean(column) for column in zip(*deltas))
             wins = sum(row[2] > 0 for row in deltas)
             summary.append(
-                f"  置信度融合相对 {control} 的配对差值（百分点）"
+                f"  {primary} 相对 {control} 的配对差值（百分点）"
                 f" Base={base:+.2f}  New={new:+.2f}  H={h:+.2f}  H 提升 {wins}/{len(group)} 个种子"
             )
+    if disagreement and results:
+        summary.extend(("", "基类验证集按类别留出结果"))
+        for (res, seed), record in sorted(results.items()):
+            validation = record["routing_validation"]
+            summary.append(f"  {res}×{res} seed {seed}  选择 {validation['selected']}")
+            for method, stats in validation["out_of_fold"].items():
+                auc = stats["auc_when_exactly_one_correct"]
+                auc_text = "—" if auc is None else f"{auc:.3f}"
+                summary.append(
+                    f"    {method:<24} 净正确数 {stats['net_correct']:+d}  AUC={auc_text}"
+                    f"  最终阈值 {validation['thresholds'][method]:.2f}"
+                )
     for res, seed in jobs:
         if (res, seed) not in results:
             summary.extend(("", f"待完成 {res}×{res} seed {seed}", failures.get((res, seed), "尚未评估")))
     payload = {"source": signature, "completed": list(results.values())}
-    with TemporaryDirectory(dir=destination.parent, prefix=".oxfordpets-confidence-") as directory:
+    report = "disagreement_summary.txt" if disagreement else "confidence_summary.txt"
+    with TemporaryDirectory(dir=destination.parent, prefix=f".{destination.stem}-") as directory:
         temporary = Path(directory) / destination.name
         with ZipFile(temporary, "w", compression=ZIP_DEFLATED) as archive:
-            archive.writestr("confidence_summary.txt", "\n".join(summary) + "\n")
+            archive.writestr(report, "\n".join(summary) + "\n")
             archive.writestr("scores.csv", table.getvalue().encode("utf-8-sig"))
             archive.writestr("details.json", json.dumps(payload, ensure_ascii=False, indent=2))
         temporary.replace(destination)
@@ -251,6 +398,7 @@ def write_bundle(destination, signature, jobs, results, failures):
 
 def run_batch(data_root, sources, signature, items, destination):
     jobs = list(product(RESOLUTIONS, SEEDS))
+    disagreement = signature["protocol"] == ROUTING_PROTOCOL
     results = cached_results(destination, signature)
     failures = {}
     train.register_custom_modules()
@@ -258,10 +406,10 @@ def run_batch(data_root, sources, signature, items, destination):
         key = (res, seed)
         print(f"[{number}/{len(jobs)}] {res}×{res} seed {seed}  {sources[key].name}", flush=True)
         if key in results:
-            print("复用已完成的融合评估", flush=True)
+            print("复用已完成的评估", flush=True)
             continue
         try:
-            results[key] = evaluate_run(res, seed, sources[key], data_root, items)
+            results[key] = evaluate_run(res, seed, sources[key], data_root, items, disagreement=disagreement)
         except KeyboardInterrupt:
             failures[key] = "批跑已中断。"
             break
@@ -279,6 +427,7 @@ def main():
     results = REPO_DIR / "results"
     parser.add_argument("--baseline-bundle", type=Path, default=results / "oxfordpets-batch.zip")
     parser.add_argument("--data-root", type=Path, default=REPO_DIR.parent / "fgvc-data")
+    parser.add_argument("--disagreement", action="store_true", help="评估验证集选择的分歧路由规则")
     args = parser.parse_args()
     data_root = args.data_root.expanduser().resolve()
     split = data_root / "oxford_pets/split_zhou_OxfordPets.json"
@@ -293,14 +442,16 @@ def main():
     except (OSError, BadZipFile, ValueError, KeyError, AssertionError) as error:
         parser.exit(2, f"本地数据检查失败 {error}\n")
     print(f"基类校准图片 {len(items)} 张，原始结果包 {args.baseline_bundle}", flush=True)
-    signature = {"protocol": PROTOCOL, "scores_sha256": digest, "split_sha256": split_digest}
+    protocol = ROUTING_PROTOCOL if args.disagreement else PROTOCOL
+    signature = {"protocol": protocol, "scores_sha256": digest, "split_sha256": split_digest}
+    filename = "oxfordpets-disagreement.zip" if args.disagreement else "oxfordpets-confidence.zip"
     results.mkdir(exist_ok=True)
     with (results / ".oxfordpets-confidence.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            parser.exit(2, "置信度融合批跑正在执行。\n")
-        return run_batch(data_root, sources, signature, items, results / "oxfordpets-confidence.zip")
+            parser.exit(2, "OxfordPets 评估批跑正在执行。\n")
+        return run_batch(data_root, sources, signature, items, results / filename)
 
 
 if __name__ == "__main__":
