@@ -45,6 +45,17 @@ python scripts/export_oxfordpets_results.py --seed 2 --ce-only
 
 如果知道具体的运行目录，可以把目录路径传给 `export_oxfordpets_results.py`。
 
+## 分类间隔约束实验
+
+用 `--reuse-baselines` 复用同一个种子和分辨率的两份 CoOp 检查点，从第三阶段重新训练。分类间隔约束在低分辨率 CoOp 判对的训练样本上生效，惩罚 LOREAL 缩小正确类别与最高错误类别之间的分数差。
+
+```bash
+SEED=2 RES=96 SHOTS=16 LOREAL_COEF_MARGIN=0.1 \
+  bash scripts/run_oxfordpets_offline.sh --reuse-baselines runs/loreal-offline-XXXXXX
+```
+
+`LOREAL_COEF_MARGIN` 默认是 `0.0`。开启后，完整结果会导出到 `results/` 下文件名含 `margin` 的文本。
+
 ## 准备 Python 环境
 
 在 PyCharm 的远程终端进入项目目录。下面以支持 CUDA 12.8 的驱动为例，创建独立的 Conda 环境。

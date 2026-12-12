@@ -28,6 +28,7 @@ LOREAL_COEF2="${LOREAL_COEF2:-2.0}"
 LOREAL_ALIGN_MIX_MAX="${LOREAL_ALIGN_MIX_MAX:-1.0}"
 LOREAL_ALIGN_MIX_START="${LOREAL_ALIGN_MIX_START:-0.0}"
 LOREAL_COEF_BPD="${LOREAL_COEF_BPD:-0.1}"
+LOREAL_COEF_MARGIN="${LOREAL_COEF_MARGIN:-0.0}"
 LOREAL_N_ATT="${LOREAL_N_ATT:-2}"
 LOREAL_ATT1_TEXT="${LOREAL_ATT1_TEXT:-color}"
 LOREAL_ATT2_TEXT="${LOREAL_ATT2_TEXT:-shape}"
@@ -62,6 +63,23 @@ STAGE4_DIR="${RUN_ROOT}/${LOREAL_TRAINER}_stage4_students_new_test/${RES}/${CONF
 LOG_ROOT="${OUTPUT_ROOT}/logs/${LOREAL_TRAINER}/${DATASET}/res${RES}/seed${SEED}"
 SUMMARY="${LOG_ROOT}/lr_base_new_summary.txt"
 mkdir -p "${LOG_ROOT}"
+
+if [[ -n "${LOREAL_BASELINE_RUN_DIR:-}" ]]; then
+  for stage_dir in "${STAGE1_DIR}" "${STAGE2_DIR}"; do
+    relative_dir="${stage_dir#"${OUTPUT_ROOT}/"}"
+    model_name="model.pth.tar-${LOAD_EPOCH}"
+    checkpoint="${LOREAL_BASELINE_RUN_DIR}/${relative_dir}/prompt_learner/${model_name}"
+    if [[ ! -f "$checkpoint" ]]; then
+      printf '找不到要复用的 CoOp 检查点 %s\n' "$checkpoint" >&2
+      exit 2
+    fi
+    mkdir -p -- "$stage_dir"
+    mkdir -- "$stage_dir/prompt_learner"
+    cp -- "$checkpoint" "$stage_dir/prompt_learner/$model_name"
+    printf '%s\n' "$model_name" > "$stage_dir/prompt_learner/checkpoint"
+    printf '复用 CoOp 检查点 %s\n' "$checkpoint"
+  done
+fi
 
 if [[ "${RESET_LOREAL}" == "1" ]]; then
   rm -rf "${STAGE3_DIR}" "${STAGE4_DIR}"
@@ -145,6 +163,10 @@ extract_acc() {
   echo "loreal_align_mix_max=${LOREAL_ALIGN_MIX_MAX}"
   echo "loreal_align_mix_start=${LOREAL_ALIGN_MIX_START}"
   echo "loreal_coef_bpd=${LOREAL_COEF_BPD}"
+  echo "loreal_coef_margin=${LOREAL_COEF_MARGIN}"
+  if [[ -n "${LOREAL_BASELINE_RUN_DIR:-}" ]]; then
+    echo "baseline_run_dir=${LOREAL_BASELINE_RUN_DIR}"
+  fi
   echo "loreal_n_att=${LOREAL_N_ATT}"
   echo "loreal_attr_texts=${LOREAL_ATT1_TEXT},${LOREAL_ATT2_TEXT},${LOREAL_ATT3_TEXT},${LOREAL_ATT4_TEXT},${LOREAL_ATT5_TEXT}"
   echo "baseline_lr_train=CoOp stage2 uses batch['niimg']; LOREAL.OSIZE=${RES}"
@@ -204,6 +226,7 @@ run_and_log loreal_lr_base_stage3 \
   --output-dir "${STAGE3_DIR}" \
   "${BASE_OPTS[@]}" DATASET.SUBSAMPLE_CLASSES base TRAINER.LEVEL 0 \
   LOREAL.OSIZE "${RES}" LOREAL.TOSIZE "${RES}" LOREAL.FORCE "${FORCE}" LOREAL.STAGE 3 \
+  LOREAL.COEF_MARGIN "${LOREAL_COEF_MARGIN}" \
   "${LOREAL_OPTS[@]}"
 
 # Stage 4: evaluate the distilled low-resolution LOREAL model on new classes.

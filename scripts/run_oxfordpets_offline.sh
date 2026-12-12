@@ -9,13 +9,19 @@ export LOREAL_OFFLINE_ACTIVE=1
 
 repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 resume_dir=""
-if [[ "${1:-}" == "--resume" ]]; then
-  resume_dir="$(cd -- "${2:?请在 --resume 后指定已有的实验目录}" && pwd)"
-  shift 2
-  if [[ ! -d "$resume_dir/output" ]]; then
-    printf '找不到已有的训练输出 %s/output\n' "$resume_dir" >&2
+if [[ "${1:-}" == "--resume" || "${1:-}" == "--reuse-baselines" ]]; then
+  source_dir="$(cd -- "${2:?请指定已有的实验目录}" && pwd)"
+  if [[ ! -d "$source_dir/output" ]]; then
+    printf '找不到已有的训练输出 %s/output\n' "$source_dir" >&2
     exit 2
   fi
+  if [[ "$1" == "--reuse-baselines" ]]; then
+    export LOREAL_BASELINE_RUN_DIR="$source_dir"
+    export FORCE=False RESET_LOREAL=0
+  else
+    resume_dir="$source_dir"
+  fi
+  shift 2
 fi
 data_root="$(cd -- "${1:-$repo_dir/../fgvc-data}" && pwd)"
 PYTHON="${PYTHON:-$(command -v python3)}"

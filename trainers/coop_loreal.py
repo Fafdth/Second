@@ -12,9 +12,29 @@ from dassl.optim import build_optimizer, build_lr_scheduler
 import math
 from clip import clip
 from clip.simple_tokenizer import SimpleTokenizer as _Tokenizer
+from .coop import PromptLearner as CoOpPromptLearner
 import os
 _tokenizer = _Tokenizer()
 from collections import OrderedDict
+
+
+def _classification_margin(logits, labels):
+    scores = logits.float()
+    targets = labels.unsqueeze(1)
+    correct = scores.gather(1, targets).squeeze(1)
+    strongest_wrong = scores.scatter(1, targets, -torch.inf).amax(dim=1)
+    return correct - strongest_wrong
+
+
+def _margin_preservation_loss(logits, coop_logits, labels):
+    if logits.size(1) < 2:
+        return logits.float().sum() * 0.0
+
+    reference_margin = _classification_margin(coop_logits.detach(), labels)
+    eligible = reference_margin > 0
+    student_margin = _classification_margin(logits, labels)
+    shortfall = (reference_margin - student_margin).clamp_min(0.0)
+    return (shortfall * eligible).sum() / eligible.sum().clamp_min(1)
 
 
 def _get_attr_cfg(cfg):
@@ -288,6 +308,9 @@ class CoOp_LOREAL(TrainerX):
 
     def check_cfg(self, cfg):
         assert cfg.TRAINER.COOP.PREC in ["fp16", "fp32", "amp"]
+        coef_margin = cfg.LOREAL.COEF_MARGIN
+        if not math.isfinite(coef_margin) or coef_margin < 0:
+            raise ValueError("LOREAL.COEF_MARGIN must be finite and nonnegative")
 
     def _stage_dir(self, stage_name, config_name, to_size, seed):
         """Resolve the two CoOp pretraining checkpoints used by stage 3.
@@ -380,6 +403,17 @@ class CoOp_LOREAL(TrainerX):
         for name, param in model.named_parameters():
             param.requires_grad_("prompt_learner.metanets" in name)
 
+    @torch.no_grad()
+    def _encode_base_coop_text(self, cfg, classnames, clip_model):
+        # The frozen stage 2 context is already loaded into the LR student.
+        # Recreate its CoOp prompts and reuse the frozen CLIP text encoder.
+        with torch.random.fork_rng(devices=[]):
+            prompt_learner = CoOpPromptLearner(cfg, classnames, clip_model)
+        prompt_learner.to(self.device)
+        prompt_learner.ctx.copy_(self.model.prompt_learner.ctx)
+        features = self.model.text_encoder(prompt_learner(), prompt_learner.tokenized_prompts)
+        return F.normalize(features, dim=-1)
+
     def build_model(self):
         cfg = self.cfg
         classnames = self.dm.dataset.classnames
@@ -408,6 +442,11 @@ class CoOp_LOREAL(TrainerX):
         self._load_prompt_checkpoint(self.model.prompt_learner, stage2_dir, cfg.OPTIM.MAX_EPOCH)
         self.model.to(self.device) 
         self._set_loreal_trainable(self.model)
+
+        self.base_coop_text_features = None
+        if cfg.LOREAL.COEF_MARGIN > 0 and cfg.LOREAL.STAGE != 4:
+            self.base_coop_text_features = self._encode_base_coop_text(cfg, classnames, clip_model)
+            print(f"Using frozen LR CoOp for margin preservation (weight={cfg.LOREAL.COEF_MARGIN})")
 
         # if cfg.MODEL.INIT_WEIGHTS:
         #     load_pretrained_weights(self.model.prompt_learner, cfg.MODEL.INIT_WEIGHTS) 
@@ -547,6 +586,14 @@ class CoOp_LOREAL(TrainerX):
             + self.cfg.LOREAL.COEF2 * loss_lld
         )
 
+        loss_margin_item = 0.0
+        if self.base_coop_text_features is not None:
+            coop_logits = self.model.logit_scale.exp() * stu2 @ self.base_coop_text_features.t()
+            margin_loss = _margin_preservation_loss(output, coop_logits, label)
+            loss_main = loss_main + self.cfg.LOREAL.COEF_MARGIN * margin_loss
+            loss_margin_item = margin_loss.item()
+            del margin_loss
+
         loss_ce_item = loss_ce.item()
         loss_hld_item = loss_hld.item()
         loss_lld_item = loss_lld.item()
@@ -589,6 +636,8 @@ class CoOp_LOREAL(TrainerX):
             "mix_w": mix_w,
             "acc": acc_item,
         }
+        if self.base_coop_text_features is not None:
+            loss_summary["loss_margin"] = loss_margin_item
 
         if (self.batch_idx + 1) == self.num_batches:
             self.update_lr()

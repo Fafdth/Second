@@ -97,7 +97,8 @@ def main():
             seed = int(settings["seed"])
             res = int(settings["resolution"])
             shots = int(settings["shots"])
-            ce_only = all(
+            margin_weight = float(settings.get("loreal_coef_margin", "0.0"))
+            ce_only = margin_weight == 0.0 and all(
                 float(settings[key]) == 0.0
                 for key in ("loreal_coef1", "loreal_coef2", "loreal_coef_bpd")
             )
@@ -112,6 +113,8 @@ def main():
             continue
 
         variant = "ce-only" if ce_only else "loreal"
+        if margin_weight > 0.0:
+            variant = "margin"
         run_id = run_dir.name.split("loreal-offline-", 1)[-1]
         filename = f"oxfordpets-res{res}-shot{shots}-seed{seed}-{variant}-{run_id}.txt"
         destination = REPO_DIR / "results" / filename
