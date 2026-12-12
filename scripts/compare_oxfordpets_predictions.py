@@ -1,16 +1,17 @@
-"""Compare predictions or evaluate equal-logit fusion on existing OxfordPets runs."""
+"""Compare predictions and evaluate score fusion on existing OxfordPets runs."""
 
 import argparse
 import os
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Optional
 
 import torch
 import yaml
+from torch.nn import functional as F
 from tqdm import tqdm
 from yacs.config import CfgNode
 
@@ -34,6 +35,7 @@ class Evaluation:
     correct: set
     logged_correct: Optional[int]
     scores: dict
+    stable: set = field(default_factory=set)
 
 
 def log_directory(run_dir):
@@ -52,7 +54,7 @@ def local_output_path(run_dir, logged_path):
 
 
 @torch.no_grad()
-def replay_eval(run_dir, log_path, data_root, scratch, keep_scores=False):
+def replay_eval(run_dir, log_path, data_root, scratch, keep_scores=False, probe_resolution=None):
     log = log_path.read_text(encoding="utf-8", errors="replace")
     arguments, _, recorded = log.partition("** Config **\n************\n")
     config_text, end, _ = recorded.partition("\nCollecting env info ...")
@@ -68,6 +70,8 @@ def replay_eval(run_dir, log_path, data_root, scratch, keep_scores=False):
     args = dict(line.split(": ", 1) for line in arguments.splitlines() if ": " in line)
     cfg = train.get_cfg_default()
     cfg.merge_from_other_cfg(CfgNode(yaml.safe_load(config_text)))
+    if probe_resolution is not None and not 16 <= probe_resolution < cfg.LOREAL.TOSIZE:
+        raise ValueError(f"Probe resolution must be at least 16 and smaller than {cfg.LOREAL.TOSIZE}")
 
     logged_model_dir = args["model_dir"] or cfg.OUTPUT_DIR
     model_dir = local_output_path(run_dir, logged_model_dir)
@@ -96,6 +100,7 @@ def replay_eval(run_dir, log_path, data_root, scratch, keep_scores=False):
     labels = {}
     correct = set()
     scores = {}
+    stable = set()
     for batch in tqdm(loader, desc=log_path.name):
         _, images, targets = trainer.parse_batch_sas(batch)
         logits = trainer.model_inference(images)
@@ -103,6 +108,16 @@ def replay_eval(run_dir, log_path, data_root, scratch, keep_scores=False):
         paths = batch["impath"]
         if keep_scores:
             scores.update(zip(paths, logits.float().cpu()))
+        if probe_resolution is not None:
+            smaller = F.interpolate(
+                images.float(), size=(probe_resolution, probe_resolution),
+                mode="bicubic", align_corners=False, antialias=True,
+            )
+            probe_predictions = trainer.model_inference(smaller).argmax(dim=1).tolist()
+            stable.update(
+                path for path, first, second in zip(paths, predictions, probe_predictions)
+                if first == second
+            )
         for path, target, prediction in zip(paths, targets.tolist(), predictions):
             labels[path] = target
             if prediction == target:
@@ -116,7 +131,7 @@ def replay_eval(run_dir, log_path, data_root, scratch, keep_scores=False):
         cfg.SEED, cfg.LOREAL.TOSIZE, cfg.DATASET.NUM_SHOTS, cfg.DATASET.SUBSAMPLE_CLASSES,
         tuple(sorted(trainer.dm.lab2cname.items())),
     )
-    return Evaluation(key, labels, correct, logged_correct, scores)
+    return Evaluation(key, labels, correct, logged_correct, scores, stable)
 
 
 def check_alignment(name, reference, *others):
@@ -125,42 +140,62 @@ def check_alignment(name, reference, *others):
             raise ValueError(f"{name} models must use the same split, images and class order")
 
 
-def equal_logit_fusion(name, coop, original):
+def fuse_logits(name, coop, original, use_stability=False):
     check_alignment(name, coop, original)
     correct = set()
     for path, label in original.labels.items():
-        logits = (coop.scores[path] + original.scores[path]) * 0.5
+        coop_weight = 1 + (use_stability and path in coop.stable)
+        loreal_weight = 1 + (use_stability and path in original.stable)
+        logits = (
+            coop_weight * coop.scores[path] + loreal_weight * original.scores[path]
+        ) / (coop_weight + loreal_weight)
         if logits.argmax().item() == label:
             correct.add(path)
     return Evaluation(original.key, original.labels, correct, None, {})
 
 
-def compare_split(name, coop, original, candidate, candidate_name="Margin"):
-    check_alignment(name, coop, original, candidate)
-    recovered = candidate.correct - original.correct
-    regressed = original.correct - candidate.correct
+def compare_split(name, coop, original, candidates):
+    check_alignment(name, coop, original, *(result for _, result in candidates))
     total = len(coop.labels)
 
     lines = [f"[{name}] samples={total:,}"]
-    for label, evaluation in (
-        ("CoOp", coop),
-        ("LOREAL", original),
-        (candidate_name, candidate),
-    ):
+    for label, evaluation in [("CoOp", coop), ("LOREAL", original), *candidates]:
         n_correct = len(evaluation.correct)
         accuracy = 100 * n_correct / total
         row = f"  {label:<8} correct={n_correct:,}  accuracy={accuracy:.2f}%"
         if evaluation.logged_correct is not None:
             row += f"  logged_correct={evaluation.logged_correct:,}"
         lines.append(row)
-    lines.extend((
-        f"  LOREAL -> {candidate_name}: wrong_to_right={len(recovered):,}  right_to_wrong={len(regressed):,}",
-        f"  Among CoOp-correct samples ({len(coop.correct):,}):",
-        f"    original_correct={len(coop.correct & original.correct):,}"
-        f"  {candidate_name.lower()}_correct={len(coop.correct & candidate.correct):,}",
-        f"    wrong_to_right={len(coop.correct & recovered):,}  right_to_wrong={len(coop.correct & regressed):,}",
-    ))
+    for candidate_name, candidate in candidates:
+        recovered = candidate.correct - original.correct
+        regressed = original.correct - candidate.correct
+        lines.extend((
+            f"  LOREAL -> {candidate_name}: wrong_to_right={len(recovered):,}  right_to_wrong={len(regressed):,}",
+            f"  Among CoOp-correct samples ({len(coop.correct):,}):",
+            f"    original_correct={len(coop.correct & original.correct):,}"
+            f"  {candidate_name.lower()}_correct={len(coop.correct & candidate.correct):,}",
+            f"    wrong_to_right={len(coop.correct & recovered):,}  right_to_wrong={len(coop.correct & regressed):,}",
+        ))
     return lines
+
+
+def stability_diagnostics(coop, original, equal, candidate):
+    disagree = {
+        path for path in coop.labels
+        if coop.scores[path].argmax().item() != original.scores[path].argmax().item()
+    }
+    favor_coop = disagree & (coop.stable - original.stable)
+    favor_loreal = disagree & (original.stable - coop.stable)
+    return [
+        f"  CoOp / LOREAL disagreements={len(disagree):,}",
+        f"    CoOp only stable={len(favor_coop):,}  LOREAL only stable={len(favor_loreal):,}",
+        f"    Among CoOp-only stable: CoOp correct={len(favor_coop & coop.correct):,}"
+        f"  LOREAL correct={len(favor_coop & original.correct):,}",
+        f"    Among LOREAL-only stable: CoOp correct={len(favor_loreal & coop.correct):,}"
+        f"  LOREAL correct={len(favor_loreal & original.correct):,}",
+        f"  Fusion -> Consistency: wrong_to_right={len(candidate.correct - equal.correct):,}"
+        f"  right_to_wrong={len(equal.correct - candidate.correct):,}",
+    ]
 
 
 def main():
@@ -171,7 +206,10 @@ def main():
         help="间隔约束运行目录，省略时评估原版 LOREAL 与低分辨率 CoOp 的等权融合",
     )
     parser.add_argument("--data-root", type=Path, default=REPO_DIR.parent / "fgvc-data")
+    parser.add_argument("--probe-resolution", type=int, help="用更低分辨率检查预测一致性并加权")
     args = parser.parse_args()
+    if args.probe_resolution is not None and args.margin_run is not None:
+        parser.error("--probe-resolution requires a single baseline run")
     baseline_run = args.baseline_run.expanduser().resolve()
     margin_run = args.margin_run.expanduser().resolve() if args.margin_run else None
     data_root = args.data_root.expanduser().resolve()
@@ -184,34 +222,55 @@ def main():
     report = ["OxfordPets paired prediction comparison", f"Baseline: {baseline_run}"]
     fusion = margin_run is None
     if fusion:
-        candidate_name = "Fusion"
         report.append("Fusion: 0.5 * CoOp logits + 0.5 * LOREAL logits")
         filename = f"oxfordpets-equal-fusion-{baseline_run.name}.txt"
     else:
-        candidate_name = "Margin"
         margin_logs = log_directory(margin_run)
         report.append(f"Margin: {margin_run}")
         filename = f"oxfordpets-predictions-{margin_run.name}.txt"
+
+    probe = args.probe_resolution
+    if probe is not None:
+        report.extend((
+            f"Probe resolution: {probe}x{probe}",
+            "Consistency: weight 2 for each model whose top-1 is stable, weight 1 otherwise",
+        ))
+        filename = f"oxfordpets-consistency-{probe}-{baseline_run.name}.txt"
 
     rates = {}
     train.register_custom_modules()
     with TemporaryDirectory(prefix="oxfordpets-prediction-") as work:
         scratch = Path(work)
         for name, (coop_log, loreal_log) in LOG_FILES.items():
-            coop = replay_eval(baseline_run, baseline_logs / coop_log, data_root, scratch, keep_scores=fusion)
-            original = replay_eval(baseline_run, baseline_logs / loreal_log, data_root, scratch, keep_scores=fusion)
+            coop = replay_eval(
+                baseline_run, baseline_logs / coop_log, data_root, scratch,
+                keep_scores=fusion, probe_resolution=probe,
+            )
+            original = replay_eval(
+                baseline_run, baseline_logs / loreal_log, data_root, scratch,
+                keep_scores=fusion, probe_resolution=probe,
+            )
+            extra_lines = []
             if fusion:
-                candidate = equal_logit_fusion(name, coop, original)
+                equal = fuse_logits(name, coop, original)
+                candidates = [("Fusion", equal)]
+                if probe is not None:
+                    adaptive = fuse_logits(name, coop, original, use_stability=True)
+                    candidates.append(("Consistency", adaptive))
+                    extra_lines = stability_diagnostics(coop, original, equal, adaptive)
             else:
                 candidate = replay_eval(margin_run, margin_logs / loreal_log, data_root, scratch)
-            report.extend(["", *compare_split(name, coop, original, candidate, candidate_name)])
-            rates[name] = [
-                100 * len(result.correct) / len(result.labels)
-                for result in (coop, original, candidate)
-            ]
+                candidates = [("Margin", candidate)]
+            report.extend(["", *compare_split(name, coop, original, candidates)])
+            report.extend(extra_lines)
+            rates[name] = {
+                label: 100 * len(result.correct) / len(result.labels)
+                for label, result in [("CoOp", coop), ("LOREAL", original), *candidates]
+            }
 
     report.extend(["", "Base / New / H"])
-    for label, base, new in zip(("CoOp", "LOREAL", candidate_name), rates["Base"], rates["New"]):
+    for label, base in rates["Base"].items():
+        new = rates["New"][label]
         h = 2 * base * new / (base + new) if base + new else 0.0
         report.append(f"  {label:<8} Base={base:.2f}%  New={new:.2f}%  H={h:.2f}%")
     destination = REPO_DIR / "results" / filename
