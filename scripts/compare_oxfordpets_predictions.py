@@ -140,7 +140,7 @@ def check_alignment(name, reference, *others):
             raise ValueError(f"{name} models must use the same split, images and class order")
 
 
-def fuse_logits(name, coop, original, use_stability=False):
+def fuse_logits(name, coop, original, use_stability=False, limit_to_top2=False):
     check_alignment(name, coop, original)
     correct = set()
     for path, label in original.labels.items():
@@ -149,7 +149,12 @@ def fuse_logits(name, coop, original, use_stability=False):
         logits = (
             coop_weight * coop.scores[path] + loreal_weight * original.scores[path]
         ) / (coop_weight + loreal_weight)
-        if logits.argmax().item() == label:
+        prediction = logits.argmax().item()
+        if limit_to_top2:
+            top_two = original.scores[path].argsort(descending=True, stable=True)[:2]
+            if prediction not in top_two:
+                prediction = top_two[0].item()
+        if prediction == label:
             correct.add(path)
     return Evaluation(original.key, original.labels, correct, None, {})
 
@@ -207,9 +212,13 @@ def main():
     )
     parser.add_argument("--data-root", type=Path, default=REPO_DIR.parent / "fgvc-data")
     parser.add_argument("--probe-resolution", type=int, help="用更低分辨率检查预测一致性并加权")
+    parser.add_argument(
+        "--loreal-top2", action="store_true",
+        help="评估只允许等权融合改判为原版 LOREAL 前两名类别的规则",
+    )
     args = parser.parse_args()
-    if args.probe_resolution is not None and args.margin_run is not None:
-        parser.error("--probe-resolution requires a single baseline run")
+    if (args.probe_resolution is not None or args.loreal_top2) and args.margin_run is not None:
+        parser.error("--probe-resolution and --loreal-top2 require a single baseline run")
     baseline_run = args.baseline_run.expanduser().resolve()
     margin_run = args.margin_run.expanduser().resolve() if args.margin_run else None
     data_root = args.data_root.expanduser().resolve()
@@ -236,6 +245,9 @@ def main():
             "Consistency: weight 2 for each model whose top-1 is stable, weight 1 otherwise",
         ))
         filename = f"oxfordpets-consistency-{probe}-{baseline_run.name}.txt"
+    if args.loreal_top2:
+        report.append("Top2: accept the equal fusion prediction within LOREAL's top two, else use LOREAL's first choice")
+        filename = f"oxfordpets-top2-{baseline_run.name}.txt"
 
     rates = {}
     train.register_custom_modules()
@@ -258,6 +270,13 @@ def main():
                     adaptive = fuse_logits(name, coop, original, use_stability=True)
                     candidates.append(("Consistency", adaptive))
                     extra_lines = stability_diagnostics(coop, original, equal, adaptive)
+                if args.loreal_top2:
+                    top2 = fuse_logits(name, coop, original, limit_to_top2=True)
+                    candidates.append(("Top2", top2))
+                    extra_lines.append(
+                        f"  Fusion -> Top2: wrong_to_right={len(top2.correct - equal.correct):,}"
+                        f"  right_to_wrong={len(equal.correct - top2.correct):,}"
+                    )
             else:
                 candidate = replay_eval(margin_run, margin_logs / loreal_log, data_root, scratch)
                 candidates = [("Margin", candidate)]
