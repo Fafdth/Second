@@ -4,6 +4,7 @@ import torch
 import torch.nn as nn
 from torch.nn import functional as F
 from torch.cuda.amp import GradScaler, autocast
+from torch.utils.checkpoint import checkpoint
 from tqdm import tqdm
 from dassl.engine import TRAINER_REGISTRY, TrainerX
 from dassl.metrics import compute_accuracy
@@ -86,6 +87,10 @@ def load_clip_to_cpu(cfg):
 
 
 class TextEncoder(nn.Module):
+    TRAIN_PROMPT_LIMIT = 768
+    EVAL_PROMPT_LIMIT = 2048
+    PROMPTS_PER_CHUNK = 256
+
     def __init__(self, clip_model):
         super().__init__()
         self.transformer = clip_model.transformer
@@ -95,6 +100,26 @@ class TextEncoder(nn.Module):
         self.dtype = clip_model.dtype
 
     def forward(self, prompts, tokenized_prompts):
+        # Image-conditioned prompts multiply the image batch by the class count.
+        # For large batches, bound the size of each transformer pass. Recompute
+        # its activations during backward to keep gradients to the meta-nets.
+        needs_grad = torch.is_grad_enabled()
+        limit = self.TRAIN_PROMPT_LIMIT if needs_grad else self.EVAL_PROMPT_LIMIT
+        if prompts.size(0) <= limit:
+            return self._encode(prompts, tokenized_prompts)
+
+        features = []
+        for prompt_chunk, token_chunk in zip(
+            prompts.split(self.PROMPTS_PER_CHUNK), tokenized_prompts.split(self.PROMPTS_PER_CHUNK)
+        ):
+            if needs_grad:
+                encoded = checkpoint(self._encode, prompt_chunk, token_chunk, use_reentrant=False)
+            else:
+                encoded = self._encode(prompt_chunk, token_chunk)
+            features.append(encoded)
+        return torch.cat(features, dim=0)
+
+    def _encode(self, prompts, tokenized_prompts):
         x = prompts + self.positional_embedding.type(self.dtype)
         x = x.permute(1, 0, 2)  # NLD -> LND
         x = self.transformer(x)
@@ -562,7 +587,10 @@ class CoOp_LOREAL(TrainerX):
         
         # Main path stays aligned with inference: teacher uses HR visual
         # semantics, student uses LR visual semantics.
-        tea_logits = self.model_teacher(image, stu1)
+        # HLD consumes teacher logits as targets. The teacher contexts for LLD
+        # are computed separately with gradients below.
+        with torch.no_grad():
+            tea_logits = self.model_teacher(image, stu1)
         mix_w = self.aligned_mix_weight()
         student_cond = F.normalize((1.0 - mix_w) * stu1 + mix_w * stu2, dim=-1)
         output = self.model(niimage, student_cond)
@@ -574,7 +602,7 @@ class CoOp_LOREAL(TrainerX):
         loss_ce = F.cross_entropy(output, label)
         loss_hld = self.cfg.TRAINER.PROMPTKD.KD_WEIGHT * F.kl_div(
             F.log_softmax(output / self.temperature, dim=1),
-            F.softmax(tea_logits.detach() / self.temperature, dim=1),
+            F.softmax(tea_logits / self.temperature, dim=1),
             reduction="batchmean",
         ) * (self.temperature * self.temperature)   
         contexts_hr = self.model_teacher.prompt_learner.attribute_contexts(stu1)
