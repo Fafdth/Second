@@ -181,7 +181,8 @@ run_lr_coop() {
 }
 
 if [[ "${LR_COOP_ONLY:-0}" == "1" ]]; then
-  run_lr_coop DATASET.FEW_SHOT_SEED "${FGVC_FEW_SHOT_SEED:--1}"
+  run_lr_coop DATASET.FEW_SHOT_SEED "${FGVC_FEW_SHOT_SEED:--1}" \
+    TRAINER.COOP.CTX_INIT_MODE "${COOP_CTX_INIT_MODE:-default}"
   exit 0
 fi
 

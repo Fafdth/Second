@@ -15,6 +15,8 @@ from clip.simple_tokenizer import SimpleTokenizer as _Tokenizer
 import os
 
 _tokenizer = _Tokenizer()
+FIXED_CONTEXT_SEED = 0
+SEMANTIC_CONTEXT = "a photo of a"
 
 
 def load_clip_to_cpu(cfg):
@@ -67,6 +69,11 @@ class PromptLearner(nn.Module):
         n_cls = len(classnames)
         n_ctx = cfg.TRAINER.COOP.N_CTX
         ctx_init = cfg.TRAINER.COOP.CTX_INIT
+        init_mode = getattr(cfg.TRAINER.COOP, "CTX_INIT_MODE", "default")
+        if init_mode not in ("default", "fixed_random", "semantic"):
+            raise ValueError(f"Unknown CoOp context initialization mode: {init_mode}")
+        if ctx_init and init_mode != "default":
+            raise ValueError("Set either CTX_INIT or a non-default CTX_INIT_MODE")
         dtype = clip_model.dtype
         ctx_dim = clip_model.ln_final.weight.shape[0]
         clip_imsize = clip_model.visual.input_resolution
@@ -91,7 +98,21 @@ class PromptLearner(nn.Module):
             else:
                 print("Initializing a generic context")
                 ctx_vectors = torch.empty(n_ctx, ctx_dim, dtype=dtype)
+            # Match the original global RNG draw so training keeps the same RNG state.
             nn.init.normal_(ctx_vectors, std=0.02)
+            if init_mode != "default":
+                generator = torch.Generator(device=ctx_vectors.device).manual_seed(FIXED_CONTEXT_SEED)
+                nn.init.normal_(ctx_vectors, std=0.02, generator=generator)
+                print(f"CoOp context initialization: {init_mode} (random seed {FIXED_CONTEXT_SEED})")
+            if init_mode == "semantic":
+                prefix_length = len(_tokenizer.encode(SEMANTIC_CONTEXT))
+                if prefix_length > n_ctx:
+                    raise ValueError(f"Semantic context needs {prefix_length} of {n_ctx} prompt tokens")
+                prefix_tokens = clip.tokenize(SEMANTIC_CONTEXT).to(clip_model.token_embedding.weight.device)
+                with torch.no_grad():
+                    prefix_vectors = clip_model.token_embedding(prefix_tokens)[0, 1 : 1 + prefix_length]
+                    ctx_vectors[..., :prefix_length, :].copy_(prefix_vectors)
+                print(f'Initialized {prefix_length} context tokens from "{SEMANTIC_CONTEXT}"')
             prompt_prefix = " ".join(["X"] * n_ctx)
 
         print(f'Initial context: "{prompt_prefix}"')
