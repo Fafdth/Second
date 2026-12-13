@@ -1,5 +1,6 @@
 import torch
 import torchvision.transforms as T
+from torchvision.transforms import functional as TF
 from tabulate import tabulate
 from torch.utils.data import Dataset as TorchDataset
 from dassl.utils import read_image
@@ -183,6 +184,43 @@ class DataManager:
         print(tabulate(table))
 
 
+class SharedCropAndFlip:
+    """Sample one crop and flip for two transforms with different output sizes."""
+
+    def __init__(self, high_transform, low_transform):
+        self.crops = []
+        self.tails = []
+        sampling_options = []
+        for transform in (high_transform, low_transform):
+            operations = getattr(transform, "transforms", ())
+            if len(operations) < 2 or not (
+                isinstance(operations[0], T.RandomResizedCrop)
+                and isinstance(operations[1], T.RandomHorizontalFlip)
+            ):
+                raise ValueError("Shared geometry requires a random resized crop followed by a horizontal flip")
+            crop, flip = operations[:2]
+            self.crops.append(crop)
+            self.tails.append(T.Compose(operations[2:]))
+            sampling_options.append((crop.scale, crop.ratio, flip.p))
+        if sampling_options[0] != sampling_options[1]:
+            raise ValueError("Both views must use the same crop and flip sampling options")
+        self.scale, self.ratio, self.flip_probability = sampling_options[0]
+
+    def __call__(self, image):
+        rectangle = T.RandomResizedCrop.get_params(image, self.scale, self.ratio)
+        flip = torch.rand(1).item() < self.flip_probability
+        views = []
+        for crop, tail in zip(self.crops, self.tails):
+            view = TF.resized_crop(
+                image, *rectangle, size=crop.size, interpolation=crop.interpolation,
+                antialias=crop.antialias,
+            )
+            if flip:
+                view = TF.hflip(view)
+            views.append(tail(view))
+        return tuple(views)
+
+
 class DatasetWrapper(TorchDataset):
 
     def __init__(self, cfg, data_source, transform=None, is_train=False):
@@ -198,6 +236,9 @@ class DatasetWrapper(TorchDataset):
         # Augmenting an image K>1 times is only allowed during training
         self.k_tfm = cfg.DATALOADER.K_TRANSFORMS if is_train else 1
         self.return_img0 = cfg.DATALOADER.RETURN_IMG0
+        self.shared_geometry = None
+        if is_train and cfg.LOREAL.STAGE == 3 and cfg.LOREAL.SHARED_GEOMETRY:
+            self.shared_geometry = SharedCropAndFlip(self.transform, self.niform)
 
         if self.k_tfm > 1 and transform is None:
             raise ValueError(
@@ -231,7 +272,20 @@ class DatasetWrapper(TorchDataset):
         }
 
         img0 = read_image(item.impath)
- 
+        if self.shared_geometry is None:
+            self._add_independent_views(output, img0)
+        else:
+            views = [self.shared_geometry(img0) for _ in range(self.k_tfm)]
+            high, low = map(list, zip(*views))
+            output["img"] = high[0] if self.k_tfm == 1 else high
+            output["niimg"] = low[0] if self.k_tfm == 1 else low
+        output["nipa"] = item.impath
+
+        if self.return_img0:
+            output["img0"] = self.to_tensor(img0)  # without any augmentation
+        return output
+
+    def _add_independent_views(self, output, img0):
         if self.transform is not None:
             if isinstance(self.transform, (list, tuple)):
                 for i, tfm in enumerate(self.transform):
@@ -260,13 +314,6 @@ class DatasetWrapper(TorchDataset):
                 output["niimg"] = img
         else:
             output["niimg"] = img0
-        output["nipa"] = item.impath
-        # idea constrast
-
-        if self.return_img0:
-            output["img0"] = self.to_tensor(img0)  # without any augmentation
-        
-        return output
 
     def _transform_image(self, tfm, img0):
         img_list = []

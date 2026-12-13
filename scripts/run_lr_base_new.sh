@@ -22,6 +22,8 @@ LOREAL_CONFIG_FILE="${LOREAL_CONFIG_FILE:-configs/trainers/CoOp_LOREAL/${CONFIG}
 LOAD_EPOCH="${LOAD_EPOCH:-50}"
 FORCE="${FORCE:-False}"
 RESET_LOREAL="${RESET_LOREAL:-0}"
+LOREAL_ONLY="${LOREAL_ONLY:-0}"
+LOREAL_SHARED_GEOMETRY="${LOREAL_SHARED_GEOMETRY:-False}"
 LOREAL_DIM="${LOREAL_DIM:-32}"
 LOREAL_COEF1="${LOREAL_COEF1:-1.0}"
 LOREAL_COEF2="${LOREAL_COEF2:-2.0}"
@@ -64,6 +66,10 @@ LOG_ROOT="${OUTPUT_ROOT}/logs/${LOREAL_TRAINER}/${DATASET}/res${RES}/seed${SEED}
 SUMMARY="${LOG_ROOT}/lr_base_new_summary.txt"
 mkdir -p "${LOG_ROOT}"
 
+if [[ "${LOREAL_ONLY}" == "1" && -z "${LOREAL_BASELINE_RUN_DIR:-}" ]]; then
+  printf 'LOREAL_ONLY=1 需要指定已有 CoOp 检查点目录 LOREAL_BASELINE_RUN_DIR。\n' >&2
+  exit 2
+fi
 if [[ -n "${LOREAL_BASELINE_RUN_DIR:-}" ]]; then
   for stage_dir in "${STAGE1_DIR}" "${STAGE2_DIR}"; do
     relative_dir="${stage_dir#"${OUTPUT_ROOT}/"}"
@@ -73,12 +79,19 @@ if [[ -n "${LOREAL_BASELINE_RUN_DIR:-}" ]]; then
       printf '找不到要复用的 CoOp 检查点 %s\n' "$checkpoint" >&2
       exit 2
     fi
+    printf '复用 CoOp 检查点 %s\n' "$checkpoint"
+    if [[ "${LOREAL_ONLY}" == "1" ]]; then
+      continue
+    fi
     mkdir -p -- "$stage_dir"
     mkdir -- "$stage_dir/prompt_learner"
     cp -- "$checkpoint" "$stage_dir/prompt_learner/$model_name"
     printf '%s\n' "$model_name" > "$stage_dir/prompt_learner/checkpoint"
-    printf '复用 CoOp 检查点 %s\n' "$checkpoint"
   done
+  if [[ "${LOREAL_ONLY}" == "1" ]]; then
+    STAGE1_DIR="${LOREAL_BASELINE_RUN_DIR}/${STAGE1_DIR#"${OUTPUT_ROOT}/"}"
+    STAGE2_DIR="${LOREAL_BASELINE_RUN_DIR}/${STAGE2_DIR#"${OUTPUT_ROOT}/"}"
+  fi
 fi
 
 if [[ "${RESET_LOREAL}" == "1" ]]; then
@@ -164,6 +177,7 @@ extract_acc() {
   echo "loreal_align_mix_start=${LOREAL_ALIGN_MIX_START}"
   echo "loreal_coef_bpd=${LOREAL_COEF_BPD}"
   echo "loreal_coef_margin=${LOREAL_COEF_MARGIN}"
+  echo "loreal_shared_geometry=${LOREAL_SHARED_GEOMETRY}"
   if [[ -n "${LOREAL_BASELINE_RUN_DIR:-}" ]]; then
     echo "baseline_run_dir=${LOREAL_BASELINE_RUN_DIR}"
   fi
@@ -180,43 +194,45 @@ extract_acc() {
   echo
 } > "${SUMMARY}"
 
-# Stage 1: standard-resolution CoOp teacher. Required by LOREAL stage 3.
-# Its final test is also the 224-trained baseline tested on LR base classes.
-run_and_log stage1_standard_teacher \
-  "${PYTHON}" train.py --root "${DATA_ROOT}" --seed "${SEED}" --trainer "${BASE_TRAINER}" \
-  --dataset-config-file "${DATASET_CONFIG_FILE}" \
-  --config-file "${BASE_CONFIG_FILE}" \
-  --output-dir "${STAGE1_DIR}" \
-  "${BASE_OPTS[@]}" DATASET.SUBSAMPLE_CLASSES base TRAINER.LEVEL 0 \
-  LOREAL.OSIZE 224 LOREAL.TOSIZE "${RES}" LOREAL.FORCE "${FORCE}" LOREAL.STAGE 1
+if [[ "${LOREAL_ONLY}" != "1" ]]; then
+  # Stage 1: standard-resolution CoOp teacher. Required by LOREAL stage 3.
+  # Its final test is also the 224-trained baseline tested on LR base classes.
+  run_and_log stage1_standard_teacher \
+    "${PYTHON}" train.py --root "${DATA_ROOT}" --seed "${SEED}" --trainer "${BASE_TRAINER}" \
+    --dataset-config-file "${DATASET_CONFIG_FILE}" \
+    --config-file "${BASE_CONFIG_FILE}" \
+    --output-dir "${STAGE1_DIR}" \
+    "${BASE_OPTS[@]}" DATASET.SUBSAMPLE_CLASSES base TRAINER.LEVEL 0 \
+    LOREAL.OSIZE 224 LOREAL.TOSIZE "${RES}" LOREAL.FORCE "${FORCE}" LOREAL.STAGE 1
 
-# Stage 1 eval: evaluate the 224-trained baseline on LR new classes.
-run_and_log baseline_hr_train_lr_new_eval \
-  "${PYTHON}" train.py --root "${DATA_ROOT}" --seed "${SEED}" --trainer "${BASE_TRAINER}" \
-  --dataset-config-file "${DATASET_CONFIG_FILE}" \
-  --config-file "${BASE_CONFIG_FILE}" \
-  --output-dir "${STAGE1_EVAL_DIR}" --model-dir "${STAGE1_DIR}" --load-epoch "${LOAD_EPOCH}" --eval-only \
-  "${BASE_OPTS[@]}" DATASET.SUBSAMPLE_CLASSES new TRAINER.LEVEL 1 INPUT.SIZE "${RES}" \
-  LOREAL.OSIZE 224 LOREAL.TOSIZE "${RES}" LOREAL.FORCE True LOREAL.STAGE 4
+  # Stage 1 eval: evaluate the 224-trained baseline on LR new classes.
+  run_and_log baseline_hr_train_lr_new_eval \
+    "${PYTHON}" train.py --root "${DATA_ROOT}" --seed "${SEED}" --trainer "${BASE_TRAINER}" \
+    --dataset-config-file "${DATASET_CONFIG_FILE}" \
+    --config-file "${BASE_CONFIG_FILE}" \
+    --output-dir "${STAGE1_EVAL_DIR}" --model-dir "${STAGE1_DIR}" --load-epoch "${LOAD_EPOCH}" --eval-only \
+    "${BASE_OPTS[@]}" DATASET.SUBSAMPLE_CLASSES new TRAINER.LEVEL 1 INPUT.SIZE "${RES}" \
+    LOREAL.OSIZE 224 LOREAL.TOSIZE "${RES}" LOREAL.FORCE True LOREAL.STAGE 4
 
-# Stage 2: low-resolution CoOp baseline. Its final test is the baseline LR base result.
-run_and_log baseline_lr_base_stage2 \
-  "${PYTHON}" train.py --root "${DATA_ROOT}" --seed "${SEED}" --trainer "${BASE_TRAINER}" \
-  --dataset-config-file "${DATASET_CONFIG_FILE}" \
-  --config-file "${BASE_CONFIG_FILE}" \
-  --output-dir "${STAGE2_DIR}" \
-  "${BASE_OPTS[@]}" DATASET.SUBSAMPLE_CLASSES base TRAINER.LEVEL 0 \
-  INPUT.SIZE "${RES}" \
-  LOREAL.OSIZE "${RES}" LOREAL.TOSIZE "${RES}" LOREAL.FORCE "${FORCE}" LOREAL.STAGE 2
+  # Stage 2: low-resolution CoOp baseline. Its final test is the baseline LR base result.
+  run_and_log baseline_lr_base_stage2 \
+    "${PYTHON}" train.py --root "${DATA_ROOT}" --seed "${SEED}" --trainer "${BASE_TRAINER}" \
+    --dataset-config-file "${DATASET_CONFIG_FILE}" \
+    --config-file "${BASE_CONFIG_FILE}" \
+    --output-dir "${STAGE2_DIR}" \
+    "${BASE_OPTS[@]}" DATASET.SUBSAMPLE_CLASSES base TRAINER.LEVEL 0 \
+    INPUT.SIZE "${RES}" \
+    LOREAL.OSIZE "${RES}" LOREAL.TOSIZE "${RES}" LOREAL.FORCE "${FORCE}" LOREAL.STAGE 2
 
-# Stage 2 eval: evaluate the same low-resolution CoOp baseline on new classes.
-run_and_log baseline_lr_new_eval \
-  "${PYTHON}" train.py --root "${DATA_ROOT}" --seed "${SEED}" --trainer "${BASE_TRAINER}" \
-  --dataset-config-file "${DATASET_CONFIG_FILE}" \
-  --config-file "${BASE_CONFIG_FILE}" \
-  --output-dir "${STAGE2_EVAL_DIR}" --model-dir "${STAGE2_DIR}" --load-epoch "${LOAD_EPOCH}" --eval-only \
-  "${BASE_OPTS[@]}" DATASET.SUBSAMPLE_CLASSES new TRAINER.LEVEL 1 INPUT.SIZE "${RES}" \
-  LOREAL.OSIZE 224 LOREAL.TOSIZE "${RES}" LOREAL.FORCE True LOREAL.STAGE 4
+  # Stage 2 eval: evaluate the same low-resolution CoOp baseline on new classes.
+  run_and_log baseline_lr_new_eval \
+    "${PYTHON}" train.py --root "${DATA_ROOT}" --seed "${SEED}" --trainer "${BASE_TRAINER}" \
+    --dataset-config-file "${DATASET_CONFIG_FILE}" \
+    --config-file "${BASE_CONFIG_FILE}" \
+    --output-dir "${STAGE2_EVAL_DIR}" --model-dir "${STAGE2_DIR}" --load-epoch "${LOAD_EPOCH}" --eval-only \
+    "${BASE_OPTS[@]}" DATASET.SUBSAMPLE_CLASSES new TRAINER.LEVEL 1 INPUT.SIZE "${RES}" \
+    LOREAL.OSIZE 224 LOREAL.TOSIZE "${RES}" LOREAL.FORCE True LOREAL.STAGE 4
+fi
 
 # Stage 3: LOREAL self-distillation. Its final test is the LOREAL LR base result.
 run_and_log loreal_lr_base_stage3 \
@@ -227,6 +243,7 @@ run_and_log loreal_lr_base_stage3 \
   "${BASE_OPTS[@]}" DATASET.SUBSAMPLE_CLASSES base TRAINER.LEVEL 0 \
   LOREAL.OSIZE "${RES}" LOREAL.TOSIZE "${RES}" LOREAL.FORCE "${FORCE}" LOREAL.STAGE 3 \
   LOREAL.COEF_MARGIN "${LOREAL_COEF_MARGIN}" \
+  LOREAL.SHARED_GEOMETRY "${LOREAL_SHARED_GEOMETRY}" \
   "${LOREAL_OPTS[@]}"
 
 # Stage 4: evaluate the distilled low-resolution LOREAL model on new classes.
