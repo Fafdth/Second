@@ -74,6 +74,8 @@ _C.DATASET.TARGET_DOMAINS = ()
 _C.DATASET.NUM_LABELED = -1
 # Number of images per class
 _C.DATASET.NUM_SHOTS = -1
+# FGVC-Aircraft can load an existing few-shot split independently of training SEED.
+_C.DATASET.FEW_SHOT_SEED = -1
 # Which class split to use for base-to-new experiments: all, base or new
 _C.DATASET.SUBSAMPLE_CLASSES = "all"
 # Percentage of validation data (only used for SSL datasets)

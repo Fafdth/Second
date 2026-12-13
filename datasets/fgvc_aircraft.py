@@ -32,7 +32,8 @@ class FGVCAircraft(DatasetBase):
 
         num_shots = cfg.DATASET.NUM_SHOTS
         if num_shots >= 1:
-            seed = cfg.SEED
+            few_shot_seed = getattr(cfg.DATASET, "FEW_SHOT_SEED", -1)
+            seed = cfg.SEED if few_shot_seed < 0 else few_shot_seed
             preprocessed = os.path.join(self.split_fewshot_dir, f"shot_{num_shots}-seed_{seed}.pkl")
             
             if os.path.exists(preprocessed):
@@ -40,6 +41,8 @@ class FGVCAircraft(DatasetBase):
                 with open(preprocessed, "rb") as file:
                     data = pickle.load(file)
                     train, val = data["train"], data["val"]
+            elif few_shot_seed >= 0:
+                raise FileNotFoundError(f"Missing cached FGVC-Aircraft few-shot split: {preprocessed}")
             else:
                 train = self.generate_fewshot_dataset(train, num_shots=num_shots)
                 val = self.generate_fewshot_dataset(val, num_shots=min(num_shots, 4))

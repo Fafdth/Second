@@ -160,6 +160,31 @@ extract_acc() {
   printf "%-28s accuracy=%-8s macro_f1=%-8s correct=%s/%s\n" "${label}" "${acc}" "${f1}" "${correct}" "${total}"
 }
 
+run_lr_coop() {
+  # Stage 2 trains the LR CoOp and evaluates the same prompt on base and new classes.
+  run_and_log baseline_lr_base_stage2 \
+    "${PYTHON}" train.py --root "${DATA_ROOT}" --seed "${SEED}" --trainer "${BASE_TRAINER}" \
+    --dataset-config-file "${DATASET_CONFIG_FILE}" \
+    --config-file "${BASE_CONFIG_FILE}" \
+    --output-dir "${STAGE2_DIR}" \
+    "${BASE_OPTS[@]}" DATASET.SUBSAMPLE_CLASSES base TRAINER.LEVEL 0 \
+    INPUT.SIZE "${RES}" \
+    LOREAL.OSIZE "${RES}" LOREAL.TOSIZE "${RES}" LOREAL.FORCE "${FORCE}" LOREAL.STAGE 2 "$@"
+
+  run_and_log baseline_lr_new_eval \
+    "${PYTHON}" train.py --root "${DATA_ROOT}" --seed "${SEED}" --trainer "${BASE_TRAINER}" \
+    --dataset-config-file "${DATASET_CONFIG_FILE}" \
+    --config-file "${BASE_CONFIG_FILE}" \
+    --output-dir "${STAGE2_EVAL_DIR}" --model-dir "${STAGE2_DIR}" --load-epoch "${LOAD_EPOCH}" --eval-only \
+    "${BASE_OPTS[@]}" DATASET.SUBSAMPLE_CLASSES new TRAINER.LEVEL 1 INPUT.SIZE "${RES}" \
+    LOREAL.OSIZE 224 LOREAL.TOSIZE "${RES}" LOREAL.FORCE True LOREAL.STAGE 4 "$@"
+}
+
+if [[ "${LR_COOP_ONLY:-0}" == "1" ]]; then
+  run_lr_coop DATASET.FEW_SHOT_SEED "${FGVC_FEW_SHOT_SEED:--1}"
+  exit 0
+fi
+
 {
   echo "LOREAL low-resolution base/new experiment"
   echo "date=$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
@@ -214,24 +239,7 @@ if [[ "${LOREAL_ONLY}" != "1" ]]; then
     "${BASE_OPTS[@]}" DATASET.SUBSAMPLE_CLASSES new TRAINER.LEVEL 1 INPUT.SIZE "${RES}" \
     LOREAL.OSIZE 224 LOREAL.TOSIZE "${RES}" LOREAL.FORCE True LOREAL.STAGE 4
 
-  # Stage 2: low-resolution CoOp baseline. Its final test is the baseline LR base result.
-  run_and_log baseline_lr_base_stage2 \
-    "${PYTHON}" train.py --root "${DATA_ROOT}" --seed "${SEED}" --trainer "${BASE_TRAINER}" \
-    --dataset-config-file "${DATASET_CONFIG_FILE}" \
-    --config-file "${BASE_CONFIG_FILE}" \
-    --output-dir "${STAGE2_DIR}" \
-    "${BASE_OPTS[@]}" DATASET.SUBSAMPLE_CLASSES base TRAINER.LEVEL 0 \
-    INPUT.SIZE "${RES}" \
-    LOREAL.OSIZE "${RES}" LOREAL.TOSIZE "${RES}" LOREAL.FORCE "${FORCE}" LOREAL.STAGE 2
-
-  # Stage 2 eval: evaluate the same low-resolution CoOp baseline on new classes.
-  run_and_log baseline_lr_new_eval \
-    "${PYTHON}" train.py --root "${DATA_ROOT}" --seed "${SEED}" --trainer "${BASE_TRAINER}" \
-    --dataset-config-file "${DATASET_CONFIG_FILE}" \
-    --config-file "${BASE_CONFIG_FILE}" \
-    --output-dir "${STAGE2_EVAL_DIR}" --model-dir "${STAGE2_DIR}" --load-epoch "${LOAD_EPOCH}" --eval-only \
-    "${BASE_OPTS[@]}" DATASET.SUBSAMPLE_CLASSES new TRAINER.LEVEL 1 INPUT.SIZE "${RES}" \
-    LOREAL.OSIZE 224 LOREAL.TOSIZE "${RES}" LOREAL.FORCE True LOREAL.STAGE 4
+  run_lr_coop
 fi
 
 # Stage 3: LOREAL self-distillation. Its final test is the LOREAL LR base result.
