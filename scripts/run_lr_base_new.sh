@@ -71,10 +71,15 @@ if [[ "${LOREAL_ONLY}" == "1" && -z "${LOREAL_BASELINE_RUN_DIR:-}" ]]; then
   exit 2
 fi
 if [[ -n "${LOREAL_BASELINE_RUN_DIR:-}" ]]; then
+  stage2_source_run="${LOREAL_STAGE2_RUN_DIR:-${LOREAL_BASELINE_RUN_DIR}}"
   for stage_dir in "${STAGE1_DIR}" "${STAGE2_DIR}"; do
     relative_dir="${stage_dir#"${OUTPUT_ROOT}/"}"
     model_name="model.pth.tar-${LOAD_EPOCH}"
-    checkpoint="${LOREAL_BASELINE_RUN_DIR}/${relative_dir}/prompt_learner/${model_name}"
+    source_run="${LOREAL_BASELINE_RUN_DIR}"
+    if [[ "${stage_dir}" == "${STAGE2_DIR}" ]]; then
+      source_run="${stage2_source_run}"
+    fi
+    checkpoint="${source_run}/${relative_dir}/prompt_learner/${model_name}"
     if [[ ! -f "$checkpoint" ]]; then
       printf '找不到要复用的 CoOp 检查点 %s\n' "$checkpoint" >&2
       exit 2
@@ -90,7 +95,7 @@ if [[ -n "${LOREAL_BASELINE_RUN_DIR:-}" ]]; then
   done
   if [[ "${LOREAL_ONLY}" == "1" ]]; then
     STAGE1_DIR="${LOREAL_BASELINE_RUN_DIR}/${STAGE1_DIR#"${OUTPUT_ROOT}/"}"
-    STAGE2_DIR="${LOREAL_BASELINE_RUN_DIR}/${STAGE2_DIR#"${OUTPUT_ROOT}/"}"
+    STAGE2_DIR="${stage2_source_run}/${STAGE2_DIR#"${OUTPUT_ROOT}/"}"
   fi
 fi
 
