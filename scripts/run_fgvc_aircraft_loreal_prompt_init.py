@@ -1,4 +1,4 @@
-"""离线验证 CoOp 提示初始化对 FGVC-Aircraft 96×96 LOREAL 的影响。"""
+"""离线验证 FGVC-Aircraft 96×96 LOREAL 的提示初值和蒸馏损失。"""
 
 import argparse
 import csv
@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import sys
 import tarfile
 import traceback
@@ -27,7 +28,9 @@ from run_oxfordpets_batch import CONFIG, MODEL_STAGES, batch_env, rates, run_com
 
 
 PROTOCOL = "fgvc-aircraft-96-loreal-prompt-init-v1"
+LOSS_PROTOCOL = "fgvc-aircraft-96-loreal-loss-ablation-v1"
 MODES = ("default", *PROMPT_MODES)
+LOSS_VARIANTS = ("ce_only", "no_hld", "no_lld", "no_bpd")
 RUNS = REPO_DIR / "runs"
 
 
@@ -109,7 +112,64 @@ def prepare_sources(data_root, baseline_bundle, prompt_bundle, baseline):
     return signature, baseline_run, reference, inputs
 
 
-def read_counts(run_dir, teacher_run, student_run, seed, recipe):
+def prepare_ablation(data_root, bundle, baseline):
+    with ZipFile(bundle) as archive:
+        raw = archive.read("details.json")
+    payload = json.loads(raw)
+    source = payload["source"]
+    caches = few_shot_cache_hashes(data_root, baseline["shots"])
+    if (source["protocol"] != PROTOCOL or source["baseline"] != baseline
+            or source["few_shot_cache_sha256"] != caches):
+        raise ValueError(f"LOREAL 提示初始化结果包与当前数据、配置或采样缓存不一致 {bundle}")
+
+    rows = [row for row in payload["completed"] if row["mode"] == "semantic"]
+    if len(rows) != len(SEEDS) or {row["seed"] for row in rows} != set(SEEDS):
+        raise ValueError(f"LOREAL 提示初始化结果包缺少完整的语义初值三种子成绩 {bundle}")
+
+    teacher_run = RUNS / f"fgvc-aircraft-res{RESOLUTION}-{fingerprint(baseline)}"
+    if source["baseline_run"] != teacher_run.name:
+        raise ValueError("原 224×224 教师目录与上一轮记录不一致")
+    semantic_run = f"fgvc-aircraft-res{RESOLUTION}-loreal-prompt-init-{fingerprint(source)}/semantic"
+    epoch = baseline["epochs"]
+    reference = {}
+    students = {}
+    for row in rows:
+        seed = row["seed"]
+        student = row["input_coop_run"]
+        pattern = rf"fgvc-aircraft-res{RESOLUTION}-coop-prompt-init-[0-9a-f]{{10}}/semantic/sample_seed{seed}"
+        if row["run"] != semantic_run or not re.fullmatch(pattern, student):
+            raise ValueError(f"种子 {seed} 的语义初值运行记录不一致")
+        counts, coop_counts = row["counts"], row["input_coop_counts"]
+        if (len(counts) != 2 or len(coop_counts) != 2
+                or any(len(pair) != 2 or pair[1] <= 0 or not 0 <= pair[0] <= pair[1]
+                       for pair in (*counts, *coop_counts))
+                or any(main[1] != coop[1] for main, coop in zip(counts, coop_counts))):
+            raise ValueError(f"种子 {seed} 的原始成绩或测试样本数无效")
+        teacher_path = stage_dir(teacher_run, seed, 0)
+        student_path = stage_dir(RUNS / student, seed, 1)
+        if checkpoint_hash(teacher_path, epoch) != source["teacher_checkpoint_sha256"][str(seed)]:
+            raise ValueError(f"224×224 教师权重与上一轮不一致 {teacher_path}")
+        if checkpoint_hash(student_path, epoch) != source["student_checkpoint_sha256"]["semantic"][str(seed)]:
+            raise ValueError(f"96×96 语义 CoOp 权重与上一轮不一致 {student_path}")
+        reference["full", seed] = {**row, "mode": "full"}
+        for mode in LOSS_VARIANTS:
+            students[mode, seed] = {"run": student, "counts": coop_counts}
+
+    options = baseline["training_options"]
+    full = {key: float(options[f"LOREAL_{key}"]) for key in ("COEF1", "COEF2", "COEF_BPD")}
+    signature = {
+        "protocol": LOSS_PROTOCOL, "baseline": baseline, "few_shot_cache_sha256": caches,
+        "reference_details_sha256": hashlib.sha256(raw).hexdigest(), "baseline_run": teacher_run.name,
+        "loss_weights": {
+            "full": full, "ce_only": dict.fromkeys(full, 0.0),
+            "no_hld": {**full, "COEF1": 0.0}, "no_lld": {**full, "COEF2": 0.0},
+            "no_bpd": {**full, "COEF_BPD": 0.0},
+        },
+    }
+    return signature, teacher_run, reference, students
+
+
+def read_counts(run_dir, teacher_run, student_run, seed, recipe, loss_weights=None):
     counts = []
     log_dir = seed_logs(run_dir, seed)
     cache = f"shot_{recipe['shots']}-seed_{seed}.pkl"
@@ -127,6 +187,9 @@ def read_counts(run_dir, teacher_run, student_run, seed, recipe):
             f"  SUBSAMPLE_CLASSES: {('base', 'new')[index]}", "  SHARED_GEOMETRY: False",
             f"  STAGE1_DIR: {stage_dir(teacher_run, seed, 0)}", f"  STAGE2_DIR: {stage_dir(student_run, seed, 1)}",
         }
+        if loss_weights is not None:
+            expected.update(f"  {key}: {value}" for key, value in loss_weights.items())
+            expected.add("  COEF_MARGIN: 0.0")
         matches = RESULT_PATTERN.findall(log)
         loaded_cache = any(
             line.startswith("Loading preprocessed few-shot data from ") and line.endswith(f"/{cache}")
@@ -145,26 +208,35 @@ def read_counts(run_dir, teacher_run, student_run, seed, recipe):
     return counts
 
 
-def write_bundle(destination, run_dir, signature, records, failures):
-    jobs = tuple(product(PROMPT_MODES, SEEDS))
+def write_bundle(destination, run_dir, signature, records, failures, control, variants):
+    jobs = tuple(product(variants, SEEDS))
     done = len(records) - len(SEEDS)
     recipe = signature["baseline"]
+    ablation = control == "full"
+    title = "蒸馏损失消融" if ablation else "提示初始化对照"
     summary = [
-        "FGVC-Aircraft 96×96 LOREAL 提示初始化对照",
-        f"已完成 {done}/{len(jobs)} 组新增 LOREAL 训练，复用 {len(SEEDS)} 组原始成绩。",
+        f"FGVC-Aircraft 96×96 LOREAL {title}",
+        f"已完成 {done}/{len(jobs)} 组新增 LOREAL 训练，复用 {len(SEEDS)} 组对照成绩。",
         f"ViT-B/16，{recipe['shots']}-shot，{recipe['epochs']} 轮。采样和训练均使用同一个 seed。",
-        "两种新增设置沿用各自种子的 224×224 CoOp 教师，分别加载固定随机和语义初值训练出的 96×96 CoOp 权重。",
-        "Base、New、H 为百分数，ΔH 为相对同种子原始 LOREAL 的百分点变化。",
-        "",
-        "低分辨率 CoOp 初值   seed    Base     New       H      ΔH   CoOp H",
     ]
+    if ablation:
+        summary.append("各组复用同种子的 224×224 教师和 96×96 语义 CoOp 权重。full 为上一轮的完整配方。")
+        for mode, weights in signature["loss_weights"].items():
+            summary.append(f"  {mode:<9} HLD={weights['COEF1']}  LLD={weights['COEF2']}  BPD={weights['COEF_BPD']}")
+    else:
+        summary.append("两种新增设置沿用各自种子的 224×224 CoOp 教师，分别加载固定随机和语义初值训练出的 96×96 CoOp 权重。")
+    summary.extend((
+        f"Base、New、H 为百分数，ΔH 为相对同种子 {control} LOREAL 的百分点变化。",
+        "",
+        "设置                  seed    Base     New       H      ΔH   CoOp H",
+    ))
     table = io.StringIO(newline="")
     writer = csv.writer(table)
     writer.writerow((
         "mode", "resolution", "seed", "base_correct", "base_total", "new_correct", "new_total",
         "base_pct", "new_pct", "h_pct", "delta_base_pp", "delta_new_pp", "delta_h_pp", "input_coop_h_pct", "run",
     ))
-    for mode in MODES:
+    for mode in (control, *variants):
         rows = []
         for seed in SEEDS:
             if (mode, seed) not in records:
@@ -172,7 +244,7 @@ def write_bundle(destination, run_dir, signature, records, failures):
             record = records[mode, seed]
             scores = rates(record["counts"])
             base, new, h = scores
-            original = rates(records["default", seed]["counts"])
+            original = rates(records[control, seed]["counts"])
             deltas = tuple(a - b for a, b in zip(scores, original))
             delta_h = deltas[2]
             coop_h = rates(record["input_coop_counts"])[2]
@@ -203,21 +275,21 @@ def write_bundle(destination, run_dir, signature, records, failures):
         temporary.replace(destination)
 
 
-def run_batch(data_root, run_dir, signature, baseline_run, reference, inputs, destination):
-    records = {("default", seed): {
-        "mode": "default", "seed": seed, "run": baseline_run.name,
-        "counts": reference[seed][LOREAL], "input_coop_counts": inputs["default", seed]["counts"],
-    } for seed in SEEDS}
+def run_batch(data_root, run_dir, signature, baseline_run, reference, inputs, destination,
+              *, control="default", variants=PROMPT_MODES):
+    records = reference.copy()
     failures = {}
-    jobs = tuple(product(PROMPT_MODES, SEEDS))
+    jobs = tuple(product(variants, SEEDS))
     recipe = signature["baseline"]
+    weights = signature.get("loss_weights", {})
     for number, key in enumerate(jobs, start=1):
         mode, seed = key
         print(f"[{number}/{len(jobs)}] LOREAL，{mode}，seed {seed}", flush=True)
         try:
             target = run_dir / mode
             student_run = RUNS / inputs[key]["run"]
-            counts = read_counts(target, baseline_run, student_run, seed, recipe)
+            loss = weights.get(mode)
+            counts = read_counts(target, baseline_run, student_run, seed, recipe, loss)
             if counts is None:
                 env = batch_env(RESOLUTION, seed)
                 env.update(
@@ -225,14 +297,16 @@ def run_batch(data_root, run_dir, signature, baseline_run, reference, inputs, de
                     OUTPUT_ROOT=str(target), LOREAL_ONLY="1", LR_COOP_ONLY="0", LOREAL_SHARED_GEOMETRY="False",
                     LOREAL_BASELINE_RUN_DIR=str(baseline_run), LOREAL_STAGE2_RUN_DIR=str(student_run),
                 )
+                if loss is not None:
+                    env.update({f"LOREAL_{term}": str(value) for term, value in loss.items()})
                 run_command(["bash", "scripts/run_lr_base_new.sh"], env)
-                counts = read_counts(target, baseline_run, student_run, seed, recipe)
+                counts = read_counts(target, baseline_run, student_run, seed, recipe, loss)
                 if counts is None:
                     raise ValueError(f"缺少与本组检查点和设置匹配的 LOREAL 日志 {seed_logs(target, seed)}")
             else:
                 print("复用已完成的训练和评估", flush=True)
-            if [total for _, total in counts] != [total for _, total in reference[seed][LOREAL]]:
-                raise ValueError("测试样本数与原始 LOREAL 不一致")
+            if [total for _, total in counts] != [total for _, total in reference[control, seed]["counts"]]:
+                raise ValueError("测试样本数与对照 LOREAL 不一致")
             records[key] = {
                 "mode": mode, "seed": seed, "run": str(target.relative_to(RUNS)), "counts": counts,
                 "input_coop_counts": inputs[key]["counts"], "input_coop_run": inputs[key]["run"],
@@ -243,8 +317,8 @@ def run_batch(data_root, run_dir, signature, baseline_run, reference, inputs, de
         except (OSError, RuntimeError, ValueError, AssertionError):
             failures[key] = traceback.format_exc(limit=7)
             print(f"该组待完成。{failures[key].splitlines()[-1]}", file=sys.stderr)
-        write_bundle(destination, run_dir, signature, records, failures)
-    write_bundle(destination, run_dir, signature, records, failures)
+        write_bundle(destination, run_dir, signature, records, failures, control, variants)
+    write_bundle(destination, run_dir, signature, records, failures, control, variants)
     done = len(records) - len(SEEDS)
     print(f"结果包 {destination}\n已完成 {done}/{len(jobs)} 组新增 LOREAL 训练", flush=True)
     return int(done != len(jobs))
@@ -256,11 +330,20 @@ def main():
     parser.add_argument("--data-root", type=Path, default=REPO_DIR.parent / "fgvc-data")
     parser.add_argument("--baseline-bundle", type=Path, default=results / "fgvc-aircraft-96-batch.zip")
     parser.add_argument("--prompt-bundle", type=Path, default=results / "fgvc-aircraft-96-coop-prompt-init.zip")
+    parser.add_argument("--loss-ablation", action="store_true", help="复用语义初值 LOREAL，逐项去掉蒸馏损失")
+    parser.add_argument("--loreal-bundle", type=Path, default=results / "fgvc-aircraft-96-loreal-prompt-init.zip")
     args = parser.parse_args()
     data_root = args.data_root.expanduser().resolve()
     baseline_bundle, prompt_bundle = args.baseline_bundle.expanduser(), args.prompt_bundle.expanduser()
-    destination = results / "fgvc-aircraft-96-loreal-prompt-init.zip"
-    if destination.resolve() in (baseline_bundle.resolve(), prompt_bundle.resolve()):
+    loreal_bundle = args.loreal_bundle.expanduser()
+    if args.loss_ablation:
+        slug, control, variants = "loss-ablation", "full", LOSS_VARIANTS
+        source_files = (loreal_bundle,)
+    else:
+        slug, control, variants = "prompt-init", "default", PROMPT_MODES
+        source_files = (baseline_bundle, prompt_bundle)
+    destination = results / f"fgvc-aircraft-96-loreal-{slug}.zip"
+    if any(destination.resolve() == path.resolve() for path in source_files):
         parser.exit(2, "请为对照结果包和本轮结果包使用不同的路径。\n")
     results.mkdir(exist_ok=True)
     os.environ["CLIP_MODEL_DIR"] = str(data_root / "weights")
@@ -274,12 +357,20 @@ def main():
             clip._download(clip_url)
             prepare_aircraft(data_root)
             baseline = experiment_signature(data_root, clip_url)
-            signature, baseline_run, reference, inputs = prepare_sources(data_root, baseline_bundle, prompt_bundle, baseline)
+            if args.loss_ablation:
+                signature, baseline_run, records, inputs = prepare_ablation(data_root, loreal_bundle, baseline)
+            else:
+                signature, baseline_run, reference, inputs = prepare_sources(data_root, baseline_bundle, prompt_bundle, baseline)
+                records = {("default", seed): {
+                    "mode": "default", "seed": seed, "run": baseline_run.name,
+                    "counts": reference[seed][LOREAL], "input_coop_counts": inputs["default", seed]["counts"],
+                } for seed in SEEDS}
         except (OSError, RuntimeError, ValueError, KeyError, TypeError, BadZipFile, tarfile.TarError) as error:
             parser.exit(2, f"离线数据或检查点核对失败 {error}\n")
-        run_dir = RUNS / f"fgvc-aircraft-res{RESOLUTION}-loreal-prompt-init-{fingerprint(signature)}"
+        run_dir = RUNS / f"fgvc-aircraft-res{RESOLUTION}-loreal-{slug}-{fingerprint(signature)}"
         print(f"已核对本地数据及两阶段 CoOp 检查点\n本轮输出目录 {run_dir}", flush=True)
-        return run_batch(data_root, run_dir, signature, baseline_run, reference, inputs, destination)
+        return run_batch(data_root, run_dir, signature, baseline_run, records, inputs, destination,
+                         control=control, variants=variants)
 
 
 if __name__ == "__main__":
