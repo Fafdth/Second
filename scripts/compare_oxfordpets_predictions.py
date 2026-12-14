@@ -59,7 +59,7 @@ def local_output_path(run_dir, logged_path):
 @torch.no_grad()
 def replay_eval(
     run_dir, log_path, data_root, scratch, keep_scores=False, probe_resolution=None,
-    *, calibration_items=None,
+    *, calibration_items=None, stage_runs=None,
 ):
     log = log_path.read_text(encoding="utf-8", errors="replace")
     arguments, _, recorded = log.partition("** Config **\n************\n")
@@ -86,7 +86,8 @@ def replay_eval(
         raise FileNotFoundError(f"Missing model directory: {model_dir}")
     for key in ("STAGE1_DIR", "STAGE2_DIR"):
         if cfg.LOREAL[key]:
-            cfg.LOREAL[key] = str(local_output_path(run_dir, cfg.LOREAL[key]))
+            source_run = stage_runs.get(key, run_dir) if stage_runs is not None else run_dir
+            cfg.LOREAL[key] = str(local_output_path(source_run, cfg.LOREAL[key]))
     cfg.DATASET.ROOT = str(data_root)
     cfg.OUTPUT_DIR = str(scratch)
     cfg.LOREAL.COEF_MARGIN = 0.0
