@@ -245,7 +245,7 @@ if [[ "${LOREAL_ONLY}" != "1" ]]; then
     "${BASE_OPTS[@]}" DATASET.SUBSAMPLE_CLASSES new TRAINER.LEVEL 1 INPUT.SIZE "${RES}" \
     LOREAL.OSIZE 224 LOREAL.TOSIZE "${RES}" LOREAL.FORCE True LOREAL.STAGE 4
 
-  run_lr_coop
+  run_lr_coop TRAINER.COOP.CTX_INIT_MODE "${COOP_CTX_INIT_MODE:-default}"
 fi
 
 # Stage 3: LOREAL self-distillation. Its final test is the LOREAL LR base result.
