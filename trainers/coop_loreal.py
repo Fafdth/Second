@@ -128,7 +128,9 @@ class TextEncoder(nn.Module):
 
         # x.shape = [batch_size, n_ctx, transformer.width]
         # take features from the eot embedding (eot_token is the highest number in each sequence)
-        x = x[torch.arange(x.shape[0]), tokenized_prompts.argmax(dim=-1)] @ self.text_projection
+        end_tokens = tokenized_prompts.argmax(dim=-1)
+        rows = torch.arange(x.shape[0], device=end_tokens.device)
+        x = x[rows, end_tokens] @ self.text_projection
 
         return x 
 
@@ -246,7 +248,7 @@ class PromptLearner(nn.Module):
             contexts.append(ctx)
         return contexts
 
-    def forward(self, image_features=None):
+    def forward(self, image_features=None, *, candidates=None):
         ctx = self.ctx
         if ctx.dim() == 2:
             ctx = ctx.unsqueeze(0).expand(self.n_cls, -1, -1)
@@ -263,15 +265,20 @@ class PromptLearner(nn.Module):
         # The prompt becomes image-conditioned: one prompt bank per image,
         # then one prompt per class inside that bank. CustomCLIP flattens this
         # [B, C, T, D] tensor before sending it through CLIP's text encoder.
-        prefix = self.token_prefix.unsqueeze(0).expand(batch_size, -1, -1, -1)
-        suffix = self.token_suffix.unsqueeze(0).expand(batch_size, -1, -1, -1)
-        ctx = ctx.unsqueeze(0).expand(batch_size, -1, -1, -1)
+        if candidates is None:
+            prefix = self.token_prefix.unsqueeze(0).expand(batch_size, -1, -1, -1)
+            suffix = self.token_suffix.unsqueeze(0).expand(batch_size, -1, -1, -1)
+            ctx = ctx.unsqueeze(0).expand(batch_size, -1, -1, -1)
+        else:
+            prefix = self.token_prefix[candidates]
+            suffix = self.token_suffix[candidates]
+            ctx = ctx[candidates]
 
         parts = [prefix]
         for idx, attr_ctx in enumerate(attr_contexts, start=1):
-            attr_ctx = attr_ctx.unsqueeze(1).expand(-1, self.n_cls, -1, -1)
+            attr_ctx = attr_ctx.unsqueeze(1).expand(-1, prefix.shape[1], -1, -1)
             middle = getattr(self, f"token_middle{idx}")
-            middle = middle.unsqueeze(0).expand(batch_size, -1, -1, -1)
+            middle = middle.unsqueeze(0).expand(batch_size, -1, -1, -1) if candidates is None else middle[candidates]
             parts.extend([attr_ctx, middle])
         parts.extend([ctx, suffix])
 
@@ -283,6 +290,7 @@ class CustomCLIP(nn.Module):
         super().__init__()
         self.prompt_learner = PromptLearner(cfg, classnames, clip_model)
         self.tokenized_prompts = self.prompt_learner.tokenized_prompts
+        self.register_buffer("candidate_tokens", self.tokenized_prompts, persistent=False)
         self.image_encoder = clip_model.visual
         self.text_encoder = TextEncoder(clip_model)
         self.logit_scale = clip_model.logit_scale
@@ -294,7 +302,13 @@ class CustomCLIP(nn.Module):
             image_features = image_features / image_features.norm(dim=-1, keepdim=True)
             return image_features
 
-    def forward(self, image, student_visual=None):
+    def forward(self, image, student_visual=None, *, candidates=None):
+        if candidates is not None:
+            if not self.prompt_learner.use_atp:
+                raise ValueError("Candidate-only encoding requires image-conditioned attribute prompts")
+            if (candidates.ndim != 2 or candidates.shape[0] != image.shape[0]
+                    or not candidates.shape[1] or candidates.dtype != torch.long):
+                raise ValueError("Expected a nonempty [images, candidates] tensor of class indices")
         image_features = self.image_encoder(image.type(self.dtype))
         image_features = image_features / image_features.norm(dim=-1, keepdim=True)
 
@@ -302,13 +316,17 @@ class CustomCLIP(nn.Module):
         # the visual feature from the other student fills this student's
         # attribute prompt slots. If no bridge feature is provided, inference
         # uses the current image feature, matching Fig. 4(c).
-        prompts = self.prompt_learner(student_visual if student_visual is not None else image_features)
+        prompts = self.prompt_learner(student_visual if student_visual is not None else image_features,
+                                      candidates=candidates)
         logit_scale = self.logit_scale.exp()
 
         if prompts.dim() == 4:
             batch_size, n_cls, n_tokens, dim = prompts.shape
             prompts = prompts.reshape(batch_size * n_cls, n_tokens, dim)
-            tokenized_prompts = self.tokenized_prompts.unsqueeze(0).expand(batch_size, -1, -1)
+            if candidates is None:
+                tokenized_prompts = self.tokenized_prompts.unsqueeze(0).expand(batch_size, -1, -1)
+            else:
+                tokenized_prompts = self.candidate_tokens[candidates]
             tokenized_prompts = tokenized_prompts.reshape(batch_size * n_cls, -1)
             text_features = self.text_encoder(prompts, tokenized_prompts)
             text_features = text_features / text_features.norm(dim=-1, keepdim=True)
