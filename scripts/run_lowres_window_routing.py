@@ -1,4 +1,4 @@
-"""实测 96×96 LOREAL 固定阈值与按窗口分配预算的批量推理。"""
+"""实测 LOREAL 固定阈值与窗口路由，可用同一组权重验证输入分辨率迁移。"""
 
 import argparse
 import csv
@@ -9,6 +9,7 @@ import json
 import math
 import os
 import sys
+from itertools import product
 from pathlib import Path
 from statistics import mean, median
 from tempfile import TemporaryDirectory
@@ -18,6 +19,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 import torch
 
 from compare_oxfordpets_predictions import restore_replay_trainer, train
+from dassl.data.transforms import build_transform
 import run_lowres_budget_routing as budget
 import run_lowres_fusion_paired as paired
 import run_lowres_gain_routing as gains
@@ -25,6 +27,9 @@ import run_lowres_routing_benchmark as bench
 
 
 PROTOCOL = "lowres-96-window-margin-routing-v1"
+TRANSFER_PROTOCOL = "lowres-window-margin-resolution-transfer-v1"
+TRAIN_RESOLUTION = 96
+TRANSFER_RESOLUTIONS = (64, TRAIN_RESOLUTION, 144)
 COOP, FULL, GLOBAL = bench.METHODS
 FIXED = "fixed_threshold"
 WINDOWS = {"window32": 32, "window128": 128}
@@ -51,6 +56,42 @@ def read_inputs(paired_path, gain_path):
             or len(rows) != len(reference) or set(previous) != set(reference)):
         raise ValueError("调用收益结果包的配方、来源或种子与配对结果不一致")
     return signatures, reference, previous, digest, hashlib.sha256(raw).hexdigest()
+
+
+def read_completed(path, signature):
+    if path.is_file():
+        try:
+            with ZipFile(path) as archive:
+                previous = json.loads(archive.read("details.json"))
+            if previous["source"] == signature:
+                return {(row.get("input_resolution", TRAIN_RESOLUTION), row["dataset"], row["seed"]): row
+                        for row in previous["completed"]}
+        except paired.EXPECTED_ERRORS as error:
+            print(f"读取已有实测失败 {error}", file=sys.stderr)
+    return {}
+
+
+def reuse_96(path, signature, reference, previous):
+    recovered = {}
+    for key, row in read_completed(path, signature).items():
+        resolution, dataset, seed = key
+        if resolution != TRAIN_RESOLUTION or (dataset, seed) not in reference:
+            continue
+        originals = reference[dataset, seed]["predictions"]
+        cutoff = -float(previous[dataset, seed]["validation"]["thresholds"]["margin"])
+        try:
+            aligned = all(
+                row["predictions"][split]["image_order_sha256"] == originals[split]["image_order_sha256"]
+                and row["predictions"][split]["labels"] == originals[split]["labels"]
+                and set(row["predictions"][split]["correct"]) == set(METHODS)
+                and set(row["timings"][split]) == set(METHODS)
+                for split in paired.SPLITS
+            )
+            if aligned and row["cutoff"] == cutoff:
+                recovered[key] = {**row, "input_resolution": resolution, "reused_96": True}
+        except paired.EXPECTED_ERRORS as error:
+            print(f"{dataset} seed {seed} 的 96×96 实测将重跑。{error}", file=sys.stderr)
+    return recovered
 
 
 def stream_windows(coop, loreal, images, temperatures, batch_size, window_size, cutoff):
@@ -136,8 +177,19 @@ def time_methods(coop, loreal, images, order, labels, temperatures, batch_size, 
     return correct, metrics
 
 
+def input_loader(trainer, seed, split, shots, name, resolution):
+    loader = bench.test_loader(trainer, seed, split, shots, name)
+    if resolution != TRAIN_RESOLUTION:
+        # Keep the trainer and its checkpoint paths at 96. Only reconstruct the test view from the source image.
+        transform_cfg = trainer.cfg.clone()
+        transform_cfg.defrost()
+        transform_cfg.LOREAL.TOSIZE = resolution
+        loader.dataset.niform = build_transform(transform_cfg, is_train=False)[-1]
+    return loader
+
+
 def evaluate_split(sources, stage_runs, data_root, scratch, seed, shots, split, reference, previous,
-                   temperatures, cutoff, batch_size, repeats):
+                   temperatures, cutoff, batch_size, repeats, *, resolution=TRAIN_RESOLUTION):
     coop, _, coop_total = restore_replay_trainer(*sources[0], data_root, scratch)
     loreal, _, full_total = restore_replay_trainer(*sources[1], data_root, scratch, stage_runs=stage_runs)
     if coop.device != loreal.device or coop.dm.lab2cname != loreal.dm.lab2cname:
@@ -145,11 +197,11 @@ def evaluate_split(sources, stage_runs, data_root, scratch, seed, shots, split, 
     coop.model.eval()
     loreal.model.eval()
     images, order, labels, digest = bench.prepared_images(
-        bench.test_loader(coop, seed, split, shots, "CoOp"),
-        bench.test_loader(loreal, seed, split, shots, "CoOp_LOREAL"),
+        input_loader(coop, seed, split, shots, "CoOp", resolution),
+        input_loader(loreal, seed, split, shots, "CoOp_LOREAL", resolution),
         data_root,
     )
-    if (len(labels) != coop_total or len(labels) != full_total or images.shape[1:] != (3, 96, 96)
+    if (len(labels) != coop_total or len(labels) != full_total or images.shape[1:] != (3, resolution, resolution)
             or any(digest != ref["image_order_sha256"] or labels != ref["labels"] for ref in (reference, previous))):
         raise ValueError("测试图片、标签或尺寸与既有结果不一致")
     print(f"{split}  {len(labels)} 张，{repeats} 次计时/方法", flush=True)
@@ -161,7 +213,8 @@ def evaluate_split(sources, stage_runs, data_root, scratch, seed, shots, split, 
     return {"labels": labels, "image_order_sha256": digest, "correct": correct}, timings
 
 
-def evaluate_seed(dataset, seed, signature, reference, previous, data_root, scratch, batch_size, repeats):
+def evaluate_seed(dataset, seed, signature, reference, previous, data_root, scratch, batch_size, repeats,
+                  *, resolution=TRAIN_RESOLUTION):
     cutoff = -float(previous["validation"]["thresholds"]["margin"])
     temperatures = reference["temperature"]["full"]
     if not math.isfinite(cutoff) or len(temperatures) != 2 or any(not math.isfinite(t) or t <= 0 for t in temperatures):
@@ -174,29 +227,39 @@ def evaluate_seed(dataset, seed, signature, reference, previous, data_root, scra
         predictions[split], timings[split] = evaluate_split(
             ((coop_run, coop_log), (full_run, full_log)), stage_runs, data_root, scratch, seed,
             signature["recipe"]["shots"], split, reference["predictions"][split], previous["predictions"][split],
-            temperatures, cutoff, batch_size, repeats,
+            temperatures, cutoff, batch_size, repeats, resolution=resolution,
         )
     return {"dataset": dataset, "seed": seed, "cutoff": cutoff, "predictions": predictions, "timings": timings}
 
 
 def write_bundle(destination, signature, records, failures, *, final=False):
-    total = len(paired.DATASETS) * len(paired.SEEDS)
+    transfer = signature["protocol"] == TRANSFER_PROTOCOL
+    resolutions = signature.get("input_resolutions", [TRAIN_RESOLUTION])
+    total = len(resolutions) * len(paired.DATASETS) * len(paired.SEEDS)
+    title = "64×64、96×96 和 144×144 输入分辨率迁移实测" if transfer else "96×96 分数差窗口路由实测"
     summary = [
-        "96×96 分数差窗口路由实测", f"已完成 {len(records)}/{total} 组。",
+        title, f"已完成 {len(records)}/{total} 组。",
         f"设备 {signature['device']}，批大小 {signature['batch_size']}，每方法 {signature['repeats']} 次取中位数。",
         "margin_25 在整个划分内排序。window32、window128 按原始数据加载顺序，每窗口选分数差最小的 25%（向下取整）。",
         "fixed_threshold 沿用 Base 验证集的分数差阈值，每 128 张打包推理。随机对照按该窗口的实际调用数计算逐图期望。",
         "计时含张量传输、模型前向、路由和融合，预处理与权重加载在计时之外。表内为批量推理时间。",
         "H 逐种子计算再平均。95% 区间在三个种子下按同一批图像配对重采样。",
     ]
+    if transfer:
+        summary.extend((
+            "全部分辨率直接用原图生成对应测试输入。沿用 96×96 训练的模型、融合温度和验证集固定阈值。",
+            f"96×96 复用符合本次计时配置的历史结果 {sum(row.get('reused_96', False) for row in records.values())} 组。",
+        ))
     table = io.StringIO(newline="")
     writer = csv.writer(table)
-    writer.writerow(("dataset", "seed", "method", "base_pct", "new_pct", "h_pct",
-                     "base_calls", "new_calls", "base_call_pct", "new_call_pct", "base_seconds", "new_seconds"))
+    columns = ("dataset", "seed", "method", "base_pct", "new_pct", "h_pct",
+               "base_calls", "new_calls", "base_call_pct", "new_call_pct", "base_seconds", "new_seconds")
+    writer.writerow(("input_resolution", *columns) if transfer else columns)
     contrasts = {}
-    for dataset in paired.DATASETS:
-        rows = [records[dataset, seed] for seed in paired.SEEDS if (dataset, seed) in records]
-        summary.append(f"\n{dataset}  {len(rows)}/{len(paired.SEEDS)} 个种子")
+    for resolution, dataset in product(resolutions, paired.DATASETS):
+        rows = [records[resolution, dataset, seed] for seed in paired.SEEDS if (resolution, dataset, seed) in records]
+        caption = f"{dataset}  {resolution}×{resolution}" if transfer else dataset
+        summary.append(f"\n{caption}  {len(rows)}/{len(paired.SEEDS)} 个种子")
         if not rows:
             continue
         full_seconds = mean(sum(row["timings"][split][FULL]["median_seconds"] for split in paired.SPLITS) for row in rows)
@@ -211,8 +274,9 @@ def write_bundle(destination, signature, records, failures, *, final=False):
                 rates.append(accuracy)
                 usage.append(percentages)
                 time_cells = [f"{s:.6f}" for s in seconds] if seconds else ["", ""]
-                writer.writerow((dataset, row["seed"], method, *(f"{a:.6f}" for a in accuracy), *calls,
-                                 *(f"{u:.6f}" for u in percentages), *time_cells))
+                cells = (dataset, row["seed"], method, *(f"{a:.6f}" for a in accuracy), *calls,
+                         *(f"{u:.6f}" for u in percentages), *time_cells)
+                writer.writerow((resolution, *cells) if transfer else cells)
                 if seconds:
                     elapsed.append(sum(seconds))
             base_call, new_call = map(mean, zip(*usage))
@@ -224,8 +288,10 @@ def write_bundle(destination, signature, records, failures, *, final=False):
                 line += f"  Base+New {seconds:.3f} s，速度是全量融合的 {full_seconds / seconds:.2f} 倍"
             summary.append(line)
         if final and len(rows) == len(paired.SEEDS):
-            contrasts[dataset] = paired.paired_h(rows, METHODS, CONTRASTS)
-            for item in contrasts[dataset]:
+            key = f"{dataset}/{resolution}" if transfer else dataset
+            comparisons = (*CONTRASTS, ("window32", FULL)) if transfer else CONTRASTS
+            contrasts[key] = paired.paired_h(rows, METHODS, comparisons)
+            for item in contrasts[key]:
                 lo, hi = item["ci95_h_pp"]
                 summary.append(f"  {item['method']} 相对 {item['control']} ΔH={item['delta_h_pp']:+.2f} pp"
                                f"（95% 区间 {lo:+.2f} 至 {hi:+.2f} pp）")
@@ -248,11 +314,14 @@ def main():
     parser.add_argument("--gain-bundle", type=Path, default=results / "lowres-96-gain-routing.zip")
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--resolution-transfer", action="store_true", help="测试同一套 96 权重在 64、96、144 输入上的表现")
     args = parser.parse_args()
     if min(args.batch_size, args.repeats) < 1:
         parser.error("--batch-size 和 --repeats 必须为正整数")
     data_root = args.data_root.expanduser().resolve()
-    destination = results / "lowres-96-window-routing.zip"
+    resolution_96 = results / "lowres-96-window-routing.zip"
+    resolutions = TRANSFER_RESOLUTIONS if args.resolution_transfer else (TRAIN_RESOLUTION,)
+    destination = results / "lowres-64-96-144-window-routing.zip" if args.resolution_transfer else resolution_96
     sources = tuple(path.expanduser().resolve() for path in (args.paired_bundle, args.gain_bundle))
     if destination.resolve() in sources:
         parser.error("请为输入和输出结果包使用不同的路径")
@@ -276,11 +345,20 @@ def main():
             "cuda": torch.version.cuda if use_cuda else None, "batch_size": args.batch_size, "repeats": args.repeats,
             "budget_percent": bench.BUDGET, "window_sizes": WINDOWS, "fixed_window_size": FIXED_WINDOW,
         }
-        records, failures = budget.read_cached(destination, signature), {}
+        recovered = {}
+        if args.resolution_transfer:
+            recovered = reuse_96(resolution_96, signature, reference, previous)
+            signature.update(protocol=TRANSFER_PROTOCOL, train_resolution=TRAIN_RESOLUTION,
+                             input_resolutions=list(resolutions))
+            print(f"96×96 已复用 {len(recovered)}/{len(reference)} 组，缺少的组会实测", flush=True)
+        records = {**recovered, **read_completed(destination, signature)}
+        failures = {}
         train.register_custom_modules()
         for dataset in paired.DATASETS:
-            if all((dataset, seed) in records for seed in paired.SEEDS):
-                print(f"{dataset} 复用已完成的三组实测", flush=True)
+            jobs = [(resolution, seed) for resolution, seed in product(resolutions, paired.SEEDS)
+                    if (resolution, dataset, seed) not in records]
+            if not jobs:
+                print(f"{dataset} 复用已完成的实测", flush=True)
                 continue
             scratch = Path(work) / dataset
             scratch.mkdir()
@@ -297,25 +375,28 @@ def main():
                 failures[dataset] = str(error)
                 print(f"{dataset} 检查未通过。{error}", file=sys.stderr)
                 continue
-            for seed in paired.SEEDS:
-                key = (dataset, seed)
-                if key in records:
-                    continue
-                print(f"{dataset} seed {seed}", flush=True)
+            for resolution, seed in jobs:
+                label = f"{dataset} {resolution}×{resolution} seed {seed}"
+                print(label, flush=True)
                 try:
-                    records[key] = evaluate_seed(dataset, seed, archived, reference[key], previous[key],
-                                                 data_root, scratch, args.batch_size, args.repeats)
+                    key = (dataset, seed)
+                    row = evaluate_seed(dataset, seed, archived, reference[key], previous[key],
+                                        data_root, scratch, args.batch_size, args.repeats, resolution=resolution)
+                    if args.resolution_transfer:
+                        row["input_resolution"] = resolution
+                    records[resolution, dataset, seed] = row
                 except KeyboardInterrupt:
                     write_bundle(destination, signature, records, failures)
                     print(f"已保存进度 {destination}")
                     return 130
                 except paired.EXPECTED_ERRORS as error:
-                    failures[f"{dataset} seed {seed}"] = str(error)
+                    failures[label] = str(error)
                     print(f"该组待完成。{error}", file=sys.stderr)
                 write_bundle(destination, signature, records, failures)
         write_bundle(destination, signature, records, failures, final=True)
-    total = len(paired.DATASETS) * len(paired.SEEDS)
-    print(f"结果包 {destination}\n已完成 {len(records)}/{total} 组窗口路由实测", flush=True)
+    total = len(resolutions) * len(paired.DATASETS) * len(paired.SEEDS)
+    outcome = "跨分辨率窗口路由评估" if args.resolution_transfer else "窗口路由实测"
+    print(f"结果包 {destination}\n已完成 {len(records)}/{total} 组{outcome}", flush=True)
     return int(len(records) != total)
 
 
