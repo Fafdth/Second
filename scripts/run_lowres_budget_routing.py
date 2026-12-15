@@ -28,24 +28,31 @@ METHODS = (*ANCHORS, *(f"{rule}_{budget}" for budget in BUDGETS for rule in ("ma
 CONTRASTS = ((PRIMARY, "CoOp"), (PRIMARY, "random_25"), (PRIMARY, "full mix_025"))
 
 
-def coop_source(dataset, seed, signature, scratch):
+def checkpoint_run(dataset, seed, signature, stage, learner="prompt_learner", mode=None):
     epoch = signature["recipe"]["epochs"]
-    tail = (Path("output/CoOp_LOREAL/base2new/train_base") / dataset
-            / f"CoOp_LOREAL_{paired.MODEL_STAGES[1]}" / "96" / paired.CONFIG / f"seed{seed}"
-            / "prompt_learner" / f"model.pth.tar-{epoch}")
+    tail = Path("output/CoOp_LOREAL/base2new/train_base") / dataset / f"CoOp_LOREAL_{paired.MODEL_STAGES[stage]}"
+    if stage:
+        tail /= "96"
+    tail /= Path(paired.CONFIG) / f"seed{seed}" / learner / f"model.pth.tar-{epoch}"
+    paths = signature["checkpoint_sha256"]
     matches = [
-        (Path(name), digest) for name, digest in signature["checkpoint_sha256"].items()
-        if Path(name).parts[-len(tail.parts):] == tail.parts
+        file for file in map(Path, paths)
+        if len(file.parts) > len(tail.parts) and file.parts[-len(tail.parts):] == tail.parts
+        and (mode is None or file.parts[-len(tail.parts) - 1] == mode)
     ]
     if len(matches) != 1:
-        raise ValueError(f"{dataset} seed {seed} 缺少唯一的语义 CoOp 检查点记录")
-    file, expect = matches[0]
-    if file.is_absolute() or ".." in file.parts or len(file.parts) <= len(tail.parts):
+        raise ValueError(f"{dataset} seed {seed} 缺少唯一的 Stage {stage + 1} {learner} 检查点记录")
+    file = matches[0]
+    if file.is_absolute() or ".." in file.parts:
         raise ValueError(f"检查点路径无效 {file}")
     path = paired.RUNS / file
-    if hashlib.sha256(path.read_bytes()).hexdigest() != expect:
-        raise ValueError(f"语义 CoOp 权重与配对复评不一致 {path}")
-    run = paired.RUNS.joinpath(*file.parts[:-len(tail.parts)])
+    if hashlib.sha256(path.read_bytes()).hexdigest() != paths[str(file)]:
+        raise ValueError(f"检查点与配对复评不一致 {path}")
+    return paired.RUNS.joinpath(*file.parts[:-len(tail.parts)])
+
+
+def coop_source(dataset, seed, signature, scratch):
+    run = checkpoint_run(dataset, seed, signature, stage=1)
     log_dir = paired.aircraft.seed_logs(run, seed) if dataset == "fgvc_aircraft" else paired.pets.logs_for(run, seed)
     logs = tuple(log_dir / name for name in paired.COOP_LOGS)
     if all(log.is_file() for log in logs):
@@ -177,7 +184,7 @@ def read_cached(destination, signature):
             if previous["source"] == signature:
                 return {(row["dataset"], row["seed"]): row for row in previous["completed"]}
         except paired.EXPECTED_ERRORS as error:
-            print(f"读取已有预算评估失败 {error}", file=sys.stderr)
+            print(f"读取已有评估失败 {error}", file=sys.stderr)
     return {}
 
 
