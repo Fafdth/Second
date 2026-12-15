@@ -100,6 +100,24 @@ def restore_replay_trainer(run_dir, log_path, data_root, scratch, *, stage_runs=
     return trainer, logged_correct, logged_total
 
 
+def base_validation_loader(trainer, items):
+    cfg = trainer.cfg
+    dataset = trainer.dm.dataset
+    paths = {Path(item.impath).resolve() for item in items}
+    if not paths or len(paths) != len(items):
+        raise ValueError("Calibration contains no images or has duplicate paths")
+    if any(Path(item.impath).resolve() in paths for subset in (dataset.train_x, dataset.val, dataset.test)
+           for item in subset):
+        raise ValueError("Calibration overlaps the loaded train or test data")
+    class_names = trainer.dm.lab2cname
+    if cfg.DATASET.SUBSAMPLE_CLASSES != "base" or any(class_names.get(item.label) != item.classname for item in items):
+        raise ValueError("Calibration classes differ from the base checkpoint")
+    return build_data_loader(
+        cfg, sampler_type=cfg.DATALOADER.TEST.SAMPLER, data_source=items,
+        batch_size=cfg.DATALOADER.TEST.BATCH_SIZE, tfm=build_transform(cfg, is_train=False), is_train=False,
+    )
+
+
 @torch.no_grad()
 def replay_eval(
     run_dir, log_path, data_root, scratch, keep_scores=False, probe_resolution=None,
@@ -123,23 +141,7 @@ def replay_eval(
     evaluation.logged_correct = logged_correct
 
     if calibration_items is not None:
-        dataset = trainer.dm.dataset
-        calibration_paths = {Path(item.impath).resolve() for item in calibration_items}
-        if any(
-            Path(item.impath).resolve() in calibration_paths
-            for subset in (dataset.train_x, dataset.val, dataset.test) for item in subset
-        ):
-            raise ValueError(f"Calibration overlaps the loaded train or test data in {log_path}")
-        class_names = trainer.dm.lab2cname
-        if cfg.DATASET.SUBSAMPLE_CLASSES != "base" or any(
-            class_names.get(item.label) != item.classname for item in calibration_items
-        ):
-            raise ValueError(f"Calibration classes differ from the base checkpoint in {log_path}")
-        calibration_loader = build_data_loader(
-            cfg, sampler_type=cfg.DATALOADER.TEST.SAMPLER, data_source=calibration_items,
-            batch_size=cfg.DATALOADER.TEST.BATCH_SIZE, tfm=build_transform(cfg, is_train=False),
-            is_train=False,
-        )
+        calibration_loader = base_validation_loader(trainer, calibration_items)
         evaluation.calibration = score_loader(
             trainer, calibration_loader, key, f"calibration {log_path.name}", keep_scores=True,
         )
