@@ -57,10 +57,7 @@ def local_output_path(run_dir, logged_path):
 
 
 @torch.no_grad()
-def replay_eval(
-    run_dir, log_path, data_root, scratch, keep_scores=False, probe_resolution=None,
-    *, calibration_items=None, stage_runs=None,
-):
+def restore_replay_trainer(run_dir, log_path, data_root, scratch, *, stage_runs=None, probe_resolution=None):
     log = log_path.read_text(encoding="utf-8", errors="replace")
     arguments, _, recorded = log.partition("** Config **\n************\n")
     config_text, end, _ = recorded.partition("\nCollecting env info ...")
@@ -100,6 +97,18 @@ def replay_eval(
     trainer = train.build_trainer(cfg)
     trainer.load_model(str(model_dir), epoch=epoch)
     trainer.set_model_mode("eval")
+    return trainer, logged_correct, logged_total
+
+
+@torch.no_grad()
+def replay_eval(
+    run_dir, log_path, data_root, scratch, keep_scores=False, probe_resolution=None,
+    *, calibration_items=None, stage_runs=None,
+):
+    trainer, logged_correct, logged_total = restore_replay_trainer(
+        run_dir, log_path, data_root, scratch, stage_runs=stage_runs, probe_resolution=probe_resolution,
+    )
+    cfg = trainer.cfg
     loader = trainer.test_loader
     if cfg.TEST.SPLIT == "val" and trainer.val_loader is not None:
         loader = trainer.val_loader

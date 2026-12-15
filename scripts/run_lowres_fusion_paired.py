@@ -170,14 +170,14 @@ def evaluate_seed(dataset, data_root, validation, recipe, seed, job, scratch):
     return {"dataset": dataset, "seed": seed, "temperature": temperature, "predictions": predictions}
 
 
-def sample_acc(predictions, split, rng):
+def sample_acc(predictions, split, rng, methods=METHODS):
     labels = np.asarray(predictions[0][split]["labels"])
     shapes = {(row[split]["image_order_sha256"], tuple(row[split]["labels"])) for row in predictions}
     if len(shapes) != 1 or not len(labels):
         raise ValueError(f"{split} 跨种子的测试图片或标签不一致")
-    hits = np.asarray([[row[split]["correct"][method] for method in METHODS] for row in predictions], dtype=np.int8)
+    hits = np.asarray([[row[split]["correct"][method] for method in methods] for row in predictions], dtype=np.int8)
     hits = hits.transpose(2, 0, 1)
-    correct = np.zeros((REPLICATES, len(predictions), len(METHODS)), dtype=np.int64)
+    correct = np.zeros((REPLICATES, len(predictions), len(methods)), dtype=np.int64)
     for label in np.unique(labels):
         group = hits[labels == label]
         # Draw once per image and reuse that draw for every seed and method.
@@ -186,14 +186,14 @@ def sample_acc(predictions, split, rng):
     return 100.0 * correct / len(labels)
 
 
-def paired_h(records):
+def paired_h(records, methods=METHODS, contrasts=CONTRASTS):
     predictions = [row["predictions"] for row in records]
     rng = np.random.default_rng(BOOTSTRAP_SEED)
-    base, new = (sample_acc(predictions, split, rng) for split in SPLITS)
+    base, new = (sample_acc(predictions, split, rng, methods) for split in SPLITS)
     h = np.divide(2 * base * new, base + new, out=np.zeros_like(base), where=(base + new) > 0).mean(axis=1)
     result = []
-    for method, control in CONTRASTS:
-        distribution = h[:, METHODS.index(method)] - h[:, METHODS.index(control)]
+    for method, control in contrasts:
+        distribution = h[:, methods.index(method)] - h[:, methods.index(control)]
         point = mean(seed_rates(row, method)[2] - seed_rates(row, control)[2] for row in records)
         result.append({"method": method, "control": control, "delta_h_pp": point,
                        "ci95_h_pp": np.percentile(distribution, (2.5, 97.5)).tolist()})
