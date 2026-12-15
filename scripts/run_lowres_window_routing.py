@@ -367,7 +367,8 @@ def write_bundle(destination, signature, records, failures, *, final=False):
     candidate_budget = sweep or signature["protocol"] == CANDIDATE_PROTOCOL
     multiple_resolutions = transfer or candidate_budget
     resolutions = signature.get("input_resolutions", [TRAIN_RESOLUTION])
-    total = len(resolutions) * len(paired.DATASETS) * len(paired.SEEDS)
+    datasets = signature.get("datasets", paired.DATASETS)
+    total = len(resolutions) * len(datasets) * len(paired.SEEDS)
     title = "96×96 分数差窗口路由实测"
     if transfer:
         title = "64×64、96×96 和 144×144 输入分辨率迁移实测"
@@ -425,7 +426,7 @@ def write_bundle(destination, signature, records, failures, *, final=False):
     if transfer:
         comparisons = (*comparisons, ("window32", FULL))
     contrasts = {}
-    for resolution, dataset in product(resolutions, paired.DATASETS):
+    for resolution, dataset in product(resolutions, datasets):
         rows = [records[resolution, dataset, seed] for seed in paired.SEEDS if (resolution, dataset, seed) in records]
         caption = f"{dataset}  {resolution}×{resolution}" if multiple_resolutions else dataset
         summary.append(f"\n{caption}  {len(rows)}/{len(paired.SEEDS)} 个种子")
