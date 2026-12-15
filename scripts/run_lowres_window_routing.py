@@ -29,6 +29,7 @@ import run_lowres_routing_benchmark as bench
 PROTOCOL = "lowres-96-window-margin-routing-v1"
 TRANSFER_PROTOCOL = "lowres-window-margin-resolution-transfer-v1"
 CANDIDATE_PROTOCOL = "lowres-window-candidate-text-budget-v1"
+SWEEP_PROTOCOL = "lowres-window-candidate-text-budget-sweep-v1"
 TRAIN_RESOLUTION = 96
 TRANSFER_RESOLUTIONS = (64, TRAIN_RESOLUTION, 144)
 CANDIDATE_RESOLUTIONS = (TRAIN_RESOLUTION, 144)
@@ -49,6 +50,24 @@ CANDIDATE_METHODS = (COOP, FULL, "window32", HALF_IMAGES, ALL_IMAGES)
 CANDIDATE_CONTRASTS = (
     (HALF_IMAGES, "window32"), (ALL_IMAGES, "window32"), (ALL_IMAGES, HALF_IMAGES),
     (HALF_IMAGES, FULL), (ALL_IMAGES, FULL), ("window32", FULL),
+)
+RANDOM_CLASSES = "window32/random_candidates"
+RANDOM_CLASS_SEED = 9147
+SWEEP_RULES = {
+    "window32/12.5%": ("window32", 8),
+    "all_images/12.5%": (ALL_IMAGES, 8),
+    RANDOM_CLASSES: (RANDOM_CLASSES, 4),
+    "window32/50%": ("window32", 2),
+    "all_images/50%": (ALL_IMAGES, 2),
+}
+SWEEP_REUSABLE = (COOP, FULL, "window32", ALL_IMAGES)
+SWEEP_METHODS = (COOP, FULL, "window32/12.5%", "all_images/12.5%", "window32", ALL_IMAGES, RANDOM_CLASSES,
+                 "window32/50%", "all_images/50%")
+SWEEP_CONTRASTS = (
+    ("all_images/12.5%", "window32/12.5%"),
+    (ALL_IMAGES, "window32"), (ALL_IMAGES, RANDOM_CLASSES),
+    ("all_images/50%", "window32/50%"),
+    ("all_images/12.5%", FULL), (ALL_IMAGES, FULL), ("all_images/50%", FULL),
 )
 
 
@@ -103,14 +122,14 @@ def reuse_96(path, signature, reference, previous):
     return recovered
 
 
-def stream_windows(coop, loreal, images, temperatures, batch_size, window_size, cutoff):
+def stream_windows(coop, loreal, images, temperatures, batch_size, window_size, cutoff, *, divisor=4):
     for window in images.split(window_size):
         inputs = window.to(coop.device)
         logits = torch.cat([coop.model_inference(batch).float() for batch in inputs.split(batch_size)])
         first, second = logits.topk(2, dim=1).values.unbind(dim=1)
         gaps = first - second
         if cutoff is None:
-            quota = len(inputs) * bench.BUDGET // 100
+            quota = len(inputs) // divisor
             selected = gaps.argsort(stable=True)[:quota]
         else:
             selected = (gaps < cutoff).nonzero(as_tuple=True)[0]
@@ -123,24 +142,28 @@ def stream_windows(coop, loreal, images, temperatures, batch_size, window_size, 
         yield prediction, selected_count
 
 
-def infer(method, coop, loreal, images, order, temperatures, batch_size, cutoff):
+def infer(method, coop, loreal, images, order, temperatures, batch_size, cutoff, *, divisor=4):
     if method in bench.METHODS:
         prediction, calls = bench.infer(method, coop, loreal, images, order, temperatures, batch_size)
         return prediction, (calls,)
     window = WINDOWS.get(method, FIXED_WINDOW)
     threshold = cutoff if method == FIXED else None
-    predictions, calls = zip(*stream_windows(coop, loreal, images, temperatures, batch_size, window, threshold))
+    predictions, calls = zip(*stream_windows(coop, loreal, images, temperatures, batch_size, window, threshold,
+                                             divisor=divisor))
     return torch.cat(predictions), calls
 
 
-def infer_candidates(method, coop, loreal, images, temperatures, batch_size):
+def infer_candidates(method, coop, loreal, images, temperatures, batch_size, *, divisor=4):
+    generator = None
+    if method == RANDOM_CLASSES:
+        generator = torch.Generator(device=coop.device).manual_seed(RANDOM_CLASS_SEED)
     predictions, calls, prompts = [], [], 0
     for window in images.split(WINDOWS["window32"]):
         inputs = window.to(coop.device)
         logits = torch.cat([coop.model_inference(batch).float() for batch in inputs.split(batch_size)])
         prediction = logits.argmax(dim=1)
         n_images, n_classes = logits.shape
-        text_budget = (n_images * bench.BUDGET // 100) * n_classes
+        text_budget = (n_images // divisor) * n_classes
         called, encoded = 0, 0
         if text_budget:
             first, second = logits.topk(2, dim=1).values.unbind(dim=1)
@@ -153,7 +176,12 @@ def infer_candidates(method, coop, loreal, images, temperatures, batch_size):
                     continue
                 for indices in group.split(batch_size):
                     scores = logits[indices]
-                    candidates = scores.argsort(dim=1, descending=True, stable=True)[:, :count].sort(dim=1).values
+                    ranking = scores
+                    if generator is not None:
+                        # Keep the CoOp prediction available while randomizing the remaining classes.
+                        ranking = torch.rand(scores.shape, device=scores.device, generator=generator)
+                        ranking.scatter_(1, scores.argmax(dim=1, keepdim=True), 2.0)
+                    candidates = ranking.argsort(dim=1, descending=True, stable=True)[:, :count].sort(dim=1).values
                     loreal_scores = loreal.model(inputs[indices], candidates=candidates)
                     chosen = bench.fused_predictions(scores.gather(1, candidates), loreal_scores, temperatures)
                     prediction[indices] = candidates.gather(1, chosen[:, None]).squeeze(1)
@@ -179,16 +207,22 @@ def random_expectation(coop, full, order, calls, window_size):
 
 @torch.inference_mode()
 def time_methods(coop, loreal, images, order, labels, temperatures, batch_size, repeats, cutoff,
-                 *, candidate_budget=False):
+                 *, candidate_budget=False, sweep=False, anchor=None):
     device = coop.device
     on_device = order.to(device)
-    timed = CANDIDATE_METHODS if candidate_budget else TIMED
+    methods = CANDIDATE_METHODS if candidate_budget else TIMED
+    if sweep:
+        methods = SWEEP_METHODS
+    prior_correct, prior_metrics = anchor if anchor is not None else ({}, {})
+    timed = tuple(method for method in methods if method not in prior_metrics)
     n_classes = len(coop.dm.lab2cname) if candidate_budget else 0
 
     def run_method(method, batch_images, batch_order):
-        if method in (HALF_IMAGES, ALL_IMAGES):
-            return infer_candidates(method, coop, loreal, batch_images, temperatures, batch_size)
-        predictions, calls = infer(method, coop, loreal, batch_images, batch_order, temperatures, batch_size, cutoff)
+        rule, divisor = SWEEP_RULES.get(method, (method, 4))
+        if rule in (HALF_IMAGES, ALL_IMAGES, RANDOM_CLASSES):
+            return infer_candidates(rule, coop, loreal, batch_images, temperatures, batch_size, divisor=divisor)
+        predictions, calls = infer(rule, coop, loreal, batch_images, batch_order, temperatures, batch_size, cutoff,
+                                   divisor=divisor)
         return predictions, calls, sum(calls) * n_classes
 
     warm_images = images[:max(FIXED_WINDOW, bench.WARMUP_BATCHES * batch_size)]
@@ -202,7 +236,7 @@ def time_methods(coop, loreal, images, order, labels, temperatures, batch_size, 
     targets = torch.tensor(labels)
     total = len(images)
     quota = total * bench.BUDGET // 100
-    expected = {COOP: 0, FULL: total, GLOBAL: quota, **dict.fromkeys(WINDOWS, quota)}
+    expected = {COOP: 0, FULL: total, GLOBAL: quota}
     for repeat in range(repeats):
         start_at = repeat % len(timed)
         for method in timed[start_at:] + timed[:start_at]:
@@ -211,10 +245,12 @@ def time_methods(coop, loreal, images, order, labels, temperatures, batch_size, 
             predictions, calls, prompts = run_method(method, images, on_device)
             bench.synchronize(device)
             times[method].append(perf_counter() - start)
-            if method in expected and sum(calls) != expected[method]:
-                raise RuntimeError(f"{method} 实际调用数 {sum(calls)} 与预算 {expected[method]} 不符")
-            if method in (HALF_IMAGES, ALL_IMAGES) and prompts != quota * n_classes:
-                raise RuntimeError(f"{method} 的文本提示数与 window32 不一致")
+            rule, divisor = SWEEP_RULES.get(method, (method, 4))
+            expected_calls = total // divisor if rule in WINDOWS else expected.get(rule)
+            if expected_calls is not None and sum(calls) != expected_calls:
+                raise RuntimeError(f"{method} 实际调用数 {sum(calls)} 与预算 {expected_calls} 不符")
+            if candidate_budget and rule not in (COOP, FULL) and prompts != (total // divisor) * n_classes:
+                raise RuntimeError(f"{method} 的文本提示数与同预算窗口不一致")
             prompt_counts[method] = prompts
             call_counts[method].append(calls)
             correctness[method] = predictions.cpu()[order].eq(targets).int()
@@ -228,7 +264,7 @@ def time_methods(coop, loreal, images, order, labels, temperatures, batch_size, 
     if candidate_budget:
         for method in timed:
             metrics[method]["text_prompts"] = prompt_counts[method]
-        return correct, metrics
+        return {**prior_correct, **correct}, {**prior_metrics, **metrics}
     for method, name in RANDOM.items():
         size = WINDOWS.get(method, FIXED_WINDOW)
         calls = call_counts[method][-1]
@@ -248,8 +284,34 @@ def input_loader(trainer, seed, split, shots, name, resolution):
     return loader
 
 
+def sweep_anchor(row, split, labels, digest, repeats, n_classes):
+    if row is None:
+        return None
+    try:
+        previous = row["predictions"][split]
+        if previous["labels"] != labels or previous["image_order_sha256"] != digest:
+            return None
+        correct = {method: previous["correct"][method] for method in SWEEP_REUSABLE}
+        metrics = {method: row["timings"][split][method] for method in SWEEP_REUSABLE}
+        total = len(labels)
+        prompt_counts = {COOP: 0, FULL: total * n_classes,
+                         "window32": (total // 4) * n_classes, ALL_IMAGES: (total // 4) * n_classes}
+        for method, metric in metrics.items():
+            seconds = metric["seconds"]
+            if (len(correct[method]) != total or len(seconds) != repeats
+                    or any(not math.isfinite(t) or t <= 0 for t in seconds)
+                    or metric["median_seconds"] != median(seconds)
+                    or metric["text_prompts"] != prompt_counts[method]
+                    or not 0 <= metric["loreal_calls"] <= total):
+                return None
+        return correct, {method: {**metric, "reused_candidate_budget": True} for method, metric in metrics.items()}
+    except paired.EXPECTED_ERRORS:
+        return None
+
+
 def evaluate_split(sources, stage_runs, data_root, scratch, seed, shots, split, reference, previous,
-                   temperatures, cutoff, batch_size, repeats, *, resolution=TRAIN_RESOLUTION, candidate_budget=False):
+                   temperatures, cutoff, batch_size, repeats, *, resolution=TRAIN_RESOLUTION, candidate_budget=False,
+                   sweep=False, reused_row=None):
     coop, _, coop_total = restore_replay_trainer(*sources[0], data_root, scratch)
     loreal, _, full_total = restore_replay_trainer(*sources[1], data_root, scratch, stage_runs=stage_runs)
     if coop.device != loreal.device or coop.dm.lab2cname != loreal.dm.lab2cname:
@@ -265,18 +327,22 @@ def evaluate_split(sources, stage_runs, data_root, scratch, seed, shots, split, 
             or any(digest != ref["image_order_sha256"] or labels != ref["labels"] for ref in (reference, previous))):
         raise ValueError("测试图片、标签或尺寸与既有结果不一致")
     print(f"{split}  {len(labels)} 张，{repeats} 次计时/方法", flush=True)
+    anchor = sweep_anchor(reused_row, split, labels, digest, repeats, len(coop.dm.lab2cname)) if sweep else None
     correct, timings = time_methods(coop, loreal, images, order, labels, temperatures, batch_size, repeats, cutoff,
-                                    candidate_budget=candidate_budget)
-    for method in (CANDIDATE_METHODS if candidate_budget else TIMED):
-        metric = timings[method]
+                                    candidate_budget=candidate_budget, sweep=sweep, anchor=anchor)
+    for method, metric in timings.items():
+        if "median_seconds" not in metric:
+            continue
         text = f"  文本提示 {metric['text_prompts']}" if candidate_budget else ""
+        if metric.get("reused_candidate_budget"):
+            text += "（复用）"
         print(f"  {method:<16} {metric['median_seconds']:.3f} s  LOREAL {metric['loreal_calls']}/{len(labels)}{text}",
               flush=True)
     return {"labels": labels, "image_order_sha256": digest, "correct": correct}, timings
 
 
 def evaluate_seed(dataset, seed, signature, reference, previous, data_root, scratch, batch_size, repeats,
-                  *, resolution=TRAIN_RESOLUTION, candidate_budget=False):
+                  *, resolution=TRAIN_RESOLUTION, candidate_budget=False, sweep=False, reused_row=None):
     cutoff = -float(previous["validation"]["thresholds"]["margin"])
     temperatures = reference["temperature"]["full"]
     if not math.isfinite(cutoff) or len(temperatures) != 2 or any(not math.isfinite(t) or t <= 0 for t in temperatures):
@@ -290,13 +356,15 @@ def evaluate_seed(dataset, seed, signature, reference, previous, data_root, scra
             ((coop_run, coop_log), (full_run, full_log)), stage_runs, data_root, scratch, seed,
             signature["recipe"]["shots"], split, reference["predictions"][split], previous["predictions"][split],
             temperatures, cutoff, batch_size, repeats, resolution=resolution, candidate_budget=candidate_budget,
+            sweep=sweep, reused_row=reused_row,
         )
     return {"dataset": dataset, "seed": seed, "cutoff": cutoff, "predictions": predictions, "timings": timings}
 
 
 def write_bundle(destination, signature, records, failures, *, final=False):
     transfer = signature["protocol"] == TRANSFER_PROTOCOL
-    candidate_budget = signature["protocol"] == CANDIDATE_PROTOCOL
+    sweep = signature["protocol"] == SWEEP_PROTOCOL
+    candidate_budget = sweep or signature["protocol"] == CANDIDATE_PROTOCOL
     multiple_resolutions = transfer or candidate_budget
     resolutions = signature.get("input_resolutions", [TRAIN_RESOLUTION])
     total = len(resolutions) * len(paired.DATASETS) * len(paired.SEEDS)
@@ -305,13 +373,24 @@ def write_bundle(destination, signature, records, failures, *, final=False):
         title = "64×64、96×96 和 144×144 输入分辨率迁移实测"
     if candidate_budget:
         title = "96×96、144×144 候选类别文本编码预算实测"
+    if sweep:
+        title = "96×96、144×144 文本提示预算曲线"
     summary = [
         title, f"已完成 {len(records)}/{total} 组。",
         f"设备 {signature['device']}，批大小 {signature['batch_size']}，每方法 {signature['repeats']} 次取中位数。",
         "计时含张量传输、模型前向、路由和融合，预处理与权重加载在计时之外。表内为批量推理时间。",
         "H 逐种子计算再平均。95% 区间在三个种子下按同一批图像配对重采样。",
     ]
-    if candidate_budget:
+    if sweep:
+        reused = sum(metric.get("reused_candidate_budget", False) for row in records.values()
+                     for split in row["timings"].values() for metric in split.values())
+        summary.extend((
+            "沿用 96×96 训练权重、融合温度和 0.25 的 LOREAL 融合权重。每 32 张按 12.5%、25%、50% 设置文本预算，尾窗口向下取整。",
+            "每个预算比较少量图片的全类别编码与全部图片的候选类别编码。25% 档额外验证保留 CoOp 首选类别、其余候选均匀随机抽取。",
+            "文本提示数按图片与类别的组合计数。实际耗时同时包括视觉编码和其他开销。",
+            f"按相同设备、批大小及计时次数复用前一批 {reused} 个方法与划分的记录。",
+        ))
+    elif candidate_budget:
         summary.extend((
             "沿用 96×96 训练权重、融合温度和 0.25 的 LOREAL 融合权重，按 32 张窗口分配文本提示数。",
             "window32 对分数差最小的 25% 图片编码全类别。half_images 和 all_images 将同样多的文本提示分给更多图片，"
@@ -334,10 +413,15 @@ def write_bundle(destination, signature, records, failures, *, final=False):
                "base_calls", "new_calls", "base_call_pct", "new_call_pct", "base_seconds", "new_seconds")
     if candidate_budget:
         columns += ("base_text_prompts", "new_text_prompts")
+    if sweep:
+        columns += ("base_reused", "new_reused")
     writer.writerow(("input_resolution", *columns) if multiple_resolutions else columns)
     methods = CANDIDATE_METHODS if candidate_budget else METHODS
     timed = CANDIDATE_METHODS if candidate_budget else TIMED
     comparisons = CANDIDATE_CONTRASTS if candidate_budget else CONTRASTS
+    if sweep:
+        methods = timed = SWEEP_METHODS
+        comparisons = SWEEP_CONTRASTS
     if transfer:
         comparisons = (*comparisons, ("window32", FULL))
     contrasts = {}
@@ -366,6 +450,8 @@ def write_bundle(destination, signature, records, failures, *, final=False):
                     cells += prompts
                     full_prompts = sum(row["timings"][split][FULL]["text_prompts"] for split in paired.SPLITS)
                     prompt_usage.append(100 * sum(prompts) / full_prompts)
+                if sweep:
+                    cells += tuple(int(metric.get("reused_candidate_budget", False)) for metric in split_metrics)
                 writer.writerow((resolution, *cells) if multiple_resolutions else cells)
                 if seconds:
                     elapsed.append(sum(seconds))
@@ -408,11 +494,14 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--resolution-transfer", action="store_true", help="测试同一套 96 权重在 64、96、144 输入上的表现")
     modes.add_argument("--candidate-budget", action="store_true", help="在 96 和 144 输入上实测等文本提示预算的候选类别推理")
+    modes.add_argument("--budget-sweep", action="store_true", help="实测三个文本提示预算和随机候选对照")
     args = parser.parse_args()
     if min(args.batch_size, args.repeats) < 1:
         parser.error("--batch-size 和 --repeats 必须为正整数")
     data_root = args.data_root.expanduser().resolve()
     resolution_96 = results / "lowres-96-window-routing.zip"
+    candidate_bundle = results / "lowres-96-144-candidate-budget.zip"
+    candidate_budget = args.candidate_budget or args.budget_sweep
     resolutions, destination, outcome = (TRAIN_RESOLUTION,), resolution_96, "窗口路由实测"
     if args.resolution_transfer:
         resolutions = TRANSFER_RESOLUTIONS
@@ -420,8 +509,12 @@ def main():
         outcome = "跨分辨率窗口路由评估"
     if args.candidate_budget:
         resolutions = CANDIDATE_RESOLUTIONS
-        destination = results / "lowres-96-144-candidate-budget.zip"
+        destination = candidate_bundle
         outcome = "候选类别预算实测"
+    if args.budget_sweep:
+        resolutions = CANDIDATE_RESOLUTIONS
+        destination = results / "lowres-96-144-prompt-budget-sweep.zip"
+        outcome = "文本提示预算曲线实测"
     sources = tuple(path.expanduser().resolve() for path in (args.paired_bundle, args.gain_bundle))
     if destination.resolve() in sources:
         parser.error("请为输入和输出结果包使用不同的路径")
@@ -451,9 +544,15 @@ def main():
             signature.update(protocol=TRANSFER_PROTOCOL, train_resolution=TRAIN_RESOLUTION,
                              input_resolutions=list(resolutions))
             print(f"96×96 已复用 {len(recovered)}/{len(reference)} 组，缺少的组会实测", flush=True)
-        if args.candidate_budget:
+        anchors = {}
+        if candidate_budget:
             signature.update(protocol=CANDIDATE_PROTOCOL, train_resolution=TRAIN_RESOLUTION,
                              input_resolutions=list(resolutions))
+        if args.budget_sweep:
+            anchors = read_completed(candidate_bundle, signature)
+            signature.update(protocol=SWEEP_PROTOCOL, prompt_budgets_percent=[12.5, 25, 50],
+                             random_class_seed=RANDOM_CLASS_SEED)
+            print(f"找到 {len(anchors)} 组可核对的 25% 档和基线记录，缺少的组会实测", flush=True)
         records = {**recovered, **read_completed(destination, signature)}
         failures = {}
         train.register_custom_modules()
@@ -485,7 +584,8 @@ def main():
                     key = (dataset, seed)
                     row = evaluate_seed(dataset, seed, archived, reference[key], previous[key],
                                         data_root, scratch, args.batch_size, args.repeats, resolution=resolution,
-                                        candidate_budget=args.candidate_budget)
+                                        candidate_budget=candidate_budget, sweep=args.budget_sweep,
+                                        reused_row=anchors.get((resolution, dataset, seed)))
                     if len(resolutions) > 1:
                         row["input_resolution"] = resolution
                     records[resolution, dataset, seed] = row
