@@ -175,9 +175,12 @@ def sample_acc(predictions, split, rng, methods=METHODS):
     shapes = {(row[split]["image_order_sha256"], tuple(row[split]["labels"])) for row in predictions}
     if len(shapes) != 1 or not len(labels):
         raise ValueError(f"{split} 跨种子的测试图片或标签不一致")
-    hits = np.asarray([[row[split]["correct"][method] for method in methods] for row in predictions], dtype=np.int8)
+    hits = np.asarray([[row[split]["correct"][method] for method in methods] for row in predictions])
+    sample_dtype = np.float64 if np.issubdtype(hits.dtype, np.floating) else np.int8
+    hits = hits.astype(sample_dtype, copy=False)
     hits = hits.transpose(2, 0, 1)
-    correct = np.zeros((REPLICATES, len(predictions), len(methods)), dtype=np.int64)
+    total_dtype = np.float64 if sample_dtype == np.float64 else np.int64
+    correct = np.zeros((REPLICATES, len(predictions), len(methods)), dtype=total_dtype)
     for label in np.unique(labels):
         group = hits[labels == label]
         # Draw once per image and reuse that draw for every seed and method.
