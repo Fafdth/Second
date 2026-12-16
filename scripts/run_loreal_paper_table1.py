@@ -66,7 +66,7 @@ def source_archive(path):
     if shutil.which("git"):
         archive = subprocess.run(
             ["git", "-C", str(REPO), "archive", "--format=zip", f"--prefix={SOURCE_NAME}/", REVISION],
-            env={**os.environ, "GIT_NO_LAZY_FETCH": "1"}, capture_output=True,
+            env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}, capture_output=True,
         )
         if archive.returncode == 0:
             return ZipFile(io.BytesIO(archive.stdout))
