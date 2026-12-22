@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""Locate the original split images in a locally extracted SUN397 dataset."""
+"""Locate the original split images and restore missing ones from a local SUN397 archive."""
 
 import argparse
 from collections import Counter, defaultdict
+import gzip
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import shutil
 import sys
+import tarfile
+import tempfile
 
 from prepare_loreal_table1_food_ucf import make_input_dir
 from run_loreal_paper_table1_remaining import DATASETS, baseline
@@ -28,6 +32,57 @@ def read_split(path):
                 raise ValueError(f"划分中的图片路径无效 {name}")
             required.add(relative)
     return required
+
+
+def restore_image(archive, member, destination, root):
+    if not destination.resolve().is_relative_to(root):
+        raise ValueError(f"图片路径超出了 SUN397 目录 {destination}")
+    if destination.is_file():
+        return destination.resolve()
+    if destination.exists() or destination.is_symlink():
+        raise ValueError(f"已有路径无法写入图片 {destination}")
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".sun397-image-", dir=destination.parent) as temporary:
+        staged = Path(temporary) / "image.part"
+        with archive.extractfile(member) as source, staged.open("wb") as output:
+            shutil.copyfileobj(source, output, length=1024 * 1024)
+            if output.tell() != member.size:
+                raise ValueError(f"压缩包中的图片内容不完整 {member.name}")
+        if not destination.is_file():
+            if destination.exists() or destination.is_symlink():
+                raise ValueError(f"已有路径无法写入图片 {destination}")
+            staged.rename(destination)
+    return destination.resolve()
+
+
+def restore_from_archive(archive_path, canonical, missing):
+    by_name = defaultdict(list)
+    for relative in missing:
+        by_name[relative.name].append(relative)
+    canonical = canonical.resolve()
+    restored = {}
+    size = archive_path.stat().st_size
+    print(f"正在顺序读取 {archive_path}（{size:,} 字节），待补 {len(missing)} 张图片", flush=True)
+    with gzip.open(archive_path, "rb") as stream, tarfile.open(fileobj=stream, mode="r|", bufsize=1024 * 1024) as archive:
+        for index, member in enumerate(archive, 1):
+            if index % 10000 == 0:
+                print(f"已检查 {index} 个压缩包条目，已补 {len(restored)}/{len(missing)} 张", flush=True)
+            path = PurePosixPath(member.name)
+            if not member.isfile() or path.is_absolute() or ".." in path.parts:
+                continue
+            matches = [relative for relative in by_name.get(path.name, ())
+                       if path.parts[-len(relative.parts):] == relative.parts]
+            if len(matches) != 1 or matches[0] in restored:
+                continue
+            relative = matches[0]
+            restored[relative] = restore_image(archive, member, canonical / relative, canonical)
+            if len(restored) % 250 == 0 or len(restored) == len(missing):
+                print(f"已从压缩包补出 {len(restored)}/{len(missing)} 张图片", flush=True)
+            if len(restored) == len(missing):
+                break
+    print(f"压缩包补图完成，已补 {len(restored)}/{len(missing)} 张", flush=True)
+    return restored
 
 
 def locate_images(dataset_root, image_dir, required):
@@ -68,6 +123,11 @@ def locate_images(dataset_root, image_dir, required):
             missing.append(relative)
 
     print(f"已扫描 {image_count} 张 JPEG，原划分已定位 {len(located)}/{len(required)} 张", flush=True)
+    archive_path = dataset_root / f"{image_dir}.tar.gz"
+    if missing and archive_path.is_file():
+        restored = restore_from_archive(archive_path, canonical, missing)
+        located.update(restored)
+        missing = [relative for relative in missing if relative not in restored]
     if missing or ambiguous:
         errors = []
         if missing:
@@ -115,5 +175,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
+    except (EOFError, KeyError, OSError, RuntimeError, TypeError, ValueError, tarfile.TarError) as error:
         sys.exit(f"SUN397 整理未完成。{error}")
