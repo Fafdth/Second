@@ -56,11 +56,16 @@ def restore_image(archive, member, destination, root):
     return destination.resolve()
 
 
-def restore_from_archive(archive_path, canonical, missing):
+def restore_from_archive(archive_path, recovery_dir, missing):
     by_name = defaultdict(list)
     for relative in missing:
         by_name[relative.name].append(relative)
-    canonical = canonical.resolve()
+    recovery_dir = recovery_dir.resolve()
+    print(f"正在检查补图目录 {recovery_dir}", flush=True)
+    recovery_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".sun397-write-check-", dir=recovery_dir) as temporary:
+        (Path(temporary) / "check").write_bytes(b"SUN397\n")
+
     restored = {}
     size = archive_path.stat().st_size
     print(f"正在顺序读取 {archive_path}（{size:,} 字节），待补 {len(missing)} 张图片", flush=True)
@@ -76,7 +81,7 @@ def restore_from_archive(archive_path, canonical, missing):
             if len(matches) != 1 or matches[0] in restored:
                 continue
             relative = matches[0]
-            restored[relative] = restore_image(archive, member, canonical / relative, canonical)
+            restored[relative] = restore_image(archive, member, recovery_dir / relative, recovery_dir)
             if len(restored) % 250 == 0 or len(restored) == len(missing):
                 print(f"已从压缩包补出 {len(restored)}/{len(missing)} 张图片", flush=True)
             if len(restored) == len(missing):
@@ -85,10 +90,16 @@ def restore_from_archive(archive_path, canonical, missing):
     return restored
 
 
-def locate_images(dataset_root, image_dir, required):
+def locate_images(dataset_root, image_dir, required, recovery_dir=None):
     canonical = dataset_root / image_dir
-    located = {relative: (canonical / relative).resolve() for relative in required
-               if (canonical / relative).is_file()}
+    roots = (recovery_dir, canonical) if recovery_dir and recovery_dir != canonical else (canonical,)
+    located = {}
+    for relative in required:
+        for root in roots:
+            candidate = root / relative
+            if candidate.is_file():
+                located[relative] = candidate.resolve()
+                break
     pending = required - located.keys()
     if not pending:
         return located
@@ -125,7 +136,7 @@ def locate_images(dataset_root, image_dir, required):
     print(f"已扫描 {image_count} 张 JPEG，原划分已定位 {len(located)}/{len(required)} 张", flush=True)
     archive_path = dataset_root / f"{image_dir}.tar.gz"
     if missing and archive_path.is_file():
-        restored = restore_from_archive(archive_path, canonical, missing)
+        restored = restore_from_archive(archive_path, roots[0], missing)
         located.update(restored)
         missing = [relative for relative in missing if relative not in restored]
     if missing or ambiguous:
@@ -151,14 +162,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-root", type=Path, default=DATA_ROOT)
     parser.add_argument("--output", type=Path, default=OUTPUT)
+    parser.add_argument("--recovery-dir", type=Path, help="Write recovered images to a separate directory")
     args = parser.parse_args()
     data_root = args.data_root.expanduser().resolve()
     output = args.output.expanduser().absolute()
     folder, (image_dir,), split_name = DATASETS["sun397"]
     dataset_root = data_root / folder
     split = dataset_root / split_name
+    recovery_dir = args.recovery_dir.expanduser().resolve() if args.recovery_dir else None
     print(f"正在核对 SUN397 固定划分 {split}", flush=True)
-    images = locate_images(dataset_root, image_dir, read_split(split))
+    images = locate_images(dataset_root, image_dir, read_split(split), recovery_dir)
     links = image_links(Path(folder) / image_dir, images)
     links.update({
         Path(folder) / split_name: split.resolve(),
